@@ -24,7 +24,9 @@ from app.db.session import get_session
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
     app.state.http = httpx.AsyncClient(
-        timeout=httpx.Timeout(10.0, connect=5.0),
+        # Upper bound only: each request is additionally bounded by its own
+        # `timeout_s` (asyncio.timeout). Crawl4AI cold starts can take >10s.
+        timeout=httpx.Timeout(60.0, connect=5.0),
         follow_redirects=True,
         headers={"User-Agent": f"webaccess-ai/{__version__}"},
     )
