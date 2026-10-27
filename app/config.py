@@ -13,6 +13,8 @@ class Settings(BaseSettings):
     admin_password: str = "change-me"
     fernet_key: str = ""
     auth_header: str = "X-Search-Token"
+    # optional JSON webhook for alerts (key exhausted, all providers down)
+    alert_webhook_url: str = ""
 
 
 settings = Settings()

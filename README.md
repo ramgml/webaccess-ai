@@ -58,6 +58,18 @@ docker compose up -d --build
 docker compose run --rm gateway uv run --no-dev alembic upgrade head
 ```
 
+### Бэкапы
+
+```bash
+./scripts/backup_postgres.sh    # дамп в ./backups, хранит 14 дней
+# cron: 0 3 * * * cd /srv/webaccess-ai && ./scripts/backup_postgres.sh >> backups/backup.log 2>&1
+```
+
+### Алерты
+
+`ALERT_WEBHOOK_URL` в `.env` — JSON-POST при исчерпании квоты провайдера
+(`{"event":"key_exhausted","provider":"tavily","until":"..."}`). Пусто = выключено.
+
 ## Команды качества (перед каждым коммитом)
 
 ```bash

@@ -17,6 +17,9 @@ build/
 .coverage
 htmlcov/
 
+# Backups (script output)
+backups/
+
 # Editors
 .idea/
 .vscode/

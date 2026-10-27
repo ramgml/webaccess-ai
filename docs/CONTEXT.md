@@ -78,7 +78,8 @@ GET /v1/stats — остатки квот, доли провайдеров, ош
 M1 скелет+compose+GitHub-репо (ramgml/webaccess-ai, private) · M2 /v1/search+searxng
 · M3 адаптеры tavily/serper/brave/exa + round-robin · M4 админка ·
 M5 extract-слой (Crawl4AI) · M6 hardening. Статус: M1–M4 выполнены (поиск, квоты,
-ключи, админка), M5 в работе (код готов, ждём живую проверку Crawl4AI).
+ключи, админка); M5 код готов, ждёт живой проверки Crawl4AI; M6 выполнен
+(/v1/stats, webhook-алерты, бэкап Postgres).
 
 ## Правила
 - Секреты — только в .env; в git не попадают никогда (включая примеры реальных ключей).

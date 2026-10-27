@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.registry import get_extractor_class
+from app.alerts import notify
 from app.api.auth import require_agent_token
 from app.api.common import classify_error, requested_types
 from app.api.schemas import (
@@ -108,7 +109,14 @@ async def extract(
             latency_ms = int((time.perf_counter() - attempt_started) * 1000)
             status, http_status = classify_error(exc)
             if status == "exhausted" and key_row is not None:
-                mark_exhausted(key_row, next_reset(datetime.now(UTC), provider.reset_day))
+                until = next_reset(datetime.now(UTC), provider.reset_day)
+                mark_exhausted(key_row, until)
+                await notify(
+                    "key_exhausted",
+                    f"{provider.type}: quota exhausted until {until.isoformat()}",
+                    provider=provider.type,
+                    until=until.isoformat(),
+                )
             cooldown.penalize(provider.id, status)
             note(
                 provider,
