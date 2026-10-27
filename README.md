@@ -43,6 +43,12 @@ curl -s http://localhost:8000/v1/extract \
 → `pages[]` с markdown каждого URL (Crawl4AI self-hosted, `capability=extract`).
 Ошибки по отдельным страницам приходят в `pages[].success/error`, а не валят весь запрос.
 
+### Статусы попыток
+
+`ok` · `empty` · `timeout` · `rate_limited` (429, кулдаун) · `exhausted` (402/403 с
+JSON-ошибкой — ключ исключается до сброса квоты) · `blocked` (403 с HTML-страницей:
+геоблок/Cloudflare — ключ НЕ сжигается, кулдаун 5 мин) · `no_key` · `http_error`.
+
 ## Админка
 
 `http://localhost:8000/admin` — вход по паролю `ADMIN_PASSWORD` из `.env`.

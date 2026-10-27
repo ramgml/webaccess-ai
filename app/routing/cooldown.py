@@ -5,6 +5,8 @@ import time
 BASE_RATE_LIMIT_TTL = 60.0
 MAX_RATE_LIMIT_TTL = 900.0
 ERROR_TTL = 30.0
+# geo/Cloudflare block pages: retry rarely, the key itself is fine
+BLOCKED_TTL = 300.0
 
 _cooldowns: dict[int, float] = {}
 _fail_streaks: dict[int, int] = {}
@@ -29,6 +31,8 @@ def penalize(provider_id: int, status: str) -> None:
         _cooldowns[provider_id] = time.monotonic() + ttl
     elif status in ("timeout", "http_error", "error"):
         _cooldowns[provider_id] = time.monotonic() + ERROR_TTL
+    elif status == "blocked":
+        _cooldowns[provider_id] = time.monotonic() + BLOCKED_TTL
 
 
 def clear(provider_id: int) -> None:
