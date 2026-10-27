@@ -44,5 +44,11 @@ class BaseProvider:
         self.http = http
         self.base_url = base_url
 
+    def _base(self) -> str:
+        """Normalized base URL; raises ValueError when the adapter is misconfigured."""
+        if not self.base_url:
+            raise ValueError(f"{self.type}: base_url is not configured")
+        return self.base_url.rstrip("/")
+
     async def search(self, request: SearchRequest, api_key: str) -> list[SearchResult]:
         raise NotImplementedError

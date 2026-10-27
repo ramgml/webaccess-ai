@@ -1,27 +1,76 @@
-"""Provider selection.
+"""Provider selection: balanced quota-aware ordering with cooldowns.
 
-M2: enabled providers supporting the requested category, best weight first.
-M3 adds quota-aware weighted round-robin on top of this.
+Paid providers with remaining quota go first, ordered by their used/quota
+ratio (lower ratio = next) — this yields weighted round-robin without state.
+Unlimited providers (SearXNG) are the last resort. Explicit `provider`
+overrides in the request bypass this module entirely.
 """
 
-from sqlalchemy import select
+from datetime import UTC, datetime
+
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import Provider
+from app.adapters.registry import get_adapter_class
+from app.db.models import Provider, UsageLog
+from app.routing.cooldown import is_cooling
+from app.routing.keys import get_active_key
+from app.routing.quotas import is_exhausted, period_start, usage_ratio
+
+QUOTA_STATUSES = ("ok", "empty")
 
 
-async def list_candidates(session: AsyncSession, category: str) -> list[Provider]:
-    """Enabled providers that support `category`, ordered by weight."""
-    providers = (
-        await session.scalars(
-            select(Provider)
-            .where(Provider.enabled.is_(True))
-            .order_by(Provider.weight.desc(), Provider.id)
+async def _used_in_period(session: AsyncSession, provider: Provider, now: datetime) -> int:
+    start = period_start(now, provider.reset_day)
+    count = await session.scalar(
+        select(func.count(UsageLog.id)).where(
+            UsageLog.provider_id == provider.id,
+            UsageLog.status.in_(QUOTA_STATUSES),
+            UsageLog.created_at >= start,
         )
-    ).all()
-    return [p for p in providers if category in p.categories]
+    )
+    return int(count or 0)
 
 
 async def get_by_type(session: AsyncSession, provider_type: str) -> Provider | None:
     """Look up a provider by its adapter type (used for explicit overrides)."""
     return await session.scalar(select(Provider).where(Provider.type == provider_type))
+
+
+def order_candidates(providers: list[Provider], usage: dict[int, int]) -> list[Provider]:
+    """Pure ordering: paid by used/quota ratio, unlimited at the end."""
+    paid = sorted(
+        (p for p in providers if p.monthly_quota is not None),
+        key=lambda p: (usage_ratio(p, usage.get(p.id, 0)), -(p.weight or 1), p.id),
+    )
+    unlimited = sorted(
+        (p for p in providers if p.monthly_quota is None),
+        key=lambda p: (usage.get(p.id, 0), -(p.weight or 1), p.id),
+    )
+    return [*paid, *unlimited]
+
+
+async def pick_candidates(session: AsyncSession, category: str) -> list[Provider]:
+    """Eligible providers in attempt order (best first)."""
+    now = datetime.now(UTC)
+    providers = (await session.scalars(select(Provider).where(Provider.enabled.is_(True)))).all()
+
+    eligible: list[Provider] = []
+    for provider in providers:
+        if category not in provider.categories:
+            continue
+        if is_cooling(provider.id):
+            continue
+        adapter_cls = get_adapter_class(provider.type)
+        if adapter_cls is None:
+            continue
+        if adapter_cls.requires_api_key and await get_active_key(session, provider) is None:
+            continue
+        eligible.append(provider)
+
+    usage: dict[int, int] = {}
+    for provider in eligible:
+        usage[provider.id] = await _used_in_period(session, provider, now)
+
+    eligible = [p for p in eligible if not is_exhausted(p, usage[p.id])]
+    return order_candidates(eligible, usage)

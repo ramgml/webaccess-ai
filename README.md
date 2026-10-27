@@ -20,6 +20,7 @@ uv run uvicorn app.main:app --reload
 
 ```bash
 uv run python -m app.cli create-token "my agent"   # токен показывается один раз
+uv run python -m app.cli add-key tavily tvly-...   # ключ шифруется в БД, провайдер включается
 
 curl -s http://localhost:8000/v1/search \
   -H "X-Search-Token: at_..." \

@@ -10,9 +10,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import require_agent_token
 from app.config import settings
-from app.db.models import AgentToken, Provider
+from app.db.models import AgentToken, ApiKey, Provider
 from app.db.session import get_session
 from app.main import app
+from app.routing import cooldown
 
 SEARCH_URL = settings.searxng_url
 
@@ -30,7 +31,7 @@ class FakeSession:
         return None
 
 
-def make_provider() -> Provider:
+def make_searxng() -> Provider:
     return Provider(
         id=1,
         type="searxng",
@@ -45,6 +46,21 @@ def make_provider() -> Provider:
     )
 
 
+def make_tavily() -> Provider:
+    return Provider(
+        id=2,
+        type="tavily",
+        name="Tavily",
+        base_url=None,
+        monthly_quota=1000,
+        reset_day=1,
+        weight=1,
+        rps_limit=None,
+        categories=["general", "news"],
+        enabled=True,
+    )
+
+
 @pytest.fixture()
 def fake_session() -> FakeSession:
     return FakeSession()
@@ -52,16 +68,21 @@ def fake_session() -> FakeSession:
 
 @pytest.fixture()
 def client(monkeypatch: pytest.MonkeyPatch, fake_session: FakeSession) -> Iterator[TestClient]:
-    provider = make_provider()
+    searxng = make_searxng()
 
-    async def fake_list_candidates(session: AsyncSession, category: str) -> list[Provider]:
-        return [provider]
+    async def fake_pick_candidates(session: AsyncSession, category: str) -> list[Provider]:
+        return [searxng]
 
     async def fake_get_by_type(session: AsyncSession, provider_type: str) -> Provider | None:
-        return provider if provider_type == provider.type else None
+        return searxng if provider_type == searxng.type else None
 
-    monkeypatch.setattr("app.api.search.list_candidates", fake_list_candidates)
+    async def fake_get_active_key(session: AsyncSession, provider: Provider) -> ApiKey | None:
+        return None
+
+    monkeypatch.setattr("app.api.search.pick_candidates", fake_pick_candidates)
     monkeypatch.setattr("app.api.search.get_by_type", fake_get_by_type)
+    monkeypatch.setattr("app.api.search.get_active_key", fake_get_active_key)
+    cooldown.reset()
 
     async def override_session() -> AsyncIterator[FakeSession]:
         yield fake_session
@@ -76,6 +97,7 @@ def client(monkeypatch: pytest.MonkeyPatch, fake_session: FakeSession) -> Iterat
             yield test_client
     finally:
         app.dependency_overrides.clear()
+        cooldown.reset()
 
 
 def test_search_returns_results(client: TestClient, fake_session: FakeSession) -> None:
@@ -123,6 +145,59 @@ def test_search_provider_error_returns_503(client: TestClient) -> None:
     detail = response.json()["detail"]
     assert detail["message"] == "all providers failed"
     assert detail["attempts"][0]["status"] == "http_error"
+
+
+def test_search_explicit_paid_provider_without_key_returns_503(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tavily = make_tavily()
+
+    async def fake_get_by_type(session: AsyncSession, provider_type: str) -> Provider | None:
+        return tavily if provider_type == "tavily" else None
+
+    async def fake_get_active_key(session: AsyncSession, provider: Provider) -> ApiKey | None:
+        return None
+
+    monkeypatch.setattr("app.api.search.get_by_type", fake_get_by_type)
+    monkeypatch.setattr("app.api.search.get_active_key", fake_get_active_key)
+
+    response = client.post(
+        "/v1/search",
+        json={"query": "hello", "provider": "tavily", "allow_fallback": False},
+    )
+
+    assert response.status_code == 503
+    detail = response.json()["detail"]
+    assert detail["attempts"][0]["status"] == "no_key"
+    assert detail["attempts"][0]["provider"] == "tavily"
+
+
+def test_search_explicit_paid_provider_without_key_falls_back(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tavily = make_tavily()
+
+    async def fake_get_by_type(session: AsyncSession, provider_type: str) -> Provider | None:
+        return tavily if provider_type == "tavily" else None
+
+    async def fake_get_active_key(session: AsyncSession, provider: Provider) -> ApiKey | None:
+        return None
+
+    monkeypatch.setattr("app.api.search.get_by_type", fake_get_by_type)
+    monkeypatch.setattr("app.api.search.get_active_key", fake_get_active_key)
+
+    with respx.mock(base_url=SEARCH_URL) as mock:
+        mock.get("/search").mock(
+            return_value=httpx.Response(
+                200, json={"results": [{"title": "T", "url": "https://a", "content": "S"}]}
+            )
+        )
+        response = client.post("/v1/search", json={"query": "hello", "provider": "tavily"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["provider_used"] == "searxng"
+    assert [a["status"] for a in body["attempts"]] == ["no_key", "ok"]
 
 
 def test_search_unknown_explicit_provider_returns_400(client: TestClient) -> None:

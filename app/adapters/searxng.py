@@ -17,9 +17,6 @@ class SearxngProvider(BaseProvider):
         super().__init__(http, base_url or settings.searxng_url)
 
     async def search(self, request: SearchRequest, api_key: str) -> list[SearchResult]:
-        if not self.base_url:
-            raise ValueError("searxng base_url is not configured")
-
         params: dict[str, str | int] = {
             "q": request.query,
             "format": "json",
@@ -30,7 +27,7 @@ class SearxngProvider(BaseProvider):
         if request.time_range:
             params["time_range"] = request.time_range
 
-        response = await self.http.get(f"{self.base_url.rstrip('/')}/search", params=params)
+        response = await self.http.get(f"{self._base()}/search", params=params)
         response.raise_for_status()
         payload: dict[str, Any] = response.json()
 

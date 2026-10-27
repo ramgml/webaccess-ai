@@ -44,6 +44,8 @@ class ApiKey(Base):
     key_mask: Mapped[str] = mapped_column(String(64))
     # active | exhausted | blocked
     status: Mapped[str] = mapped_column(String(16), default="active")
+    # set when a provider answers 402/403: the key is skipped until this moment
+    exhausted_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
