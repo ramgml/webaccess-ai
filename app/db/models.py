@@ -21,6 +21,8 @@ class Provider(Base):
     base_url: Mapped[str | None] = mapped_column(String(512))
     # monthly request quota; NULL = unlimited (e.g. self-hosted searxng)
     monthly_quota: Mapped[int | None] = mapped_column(Integer)
+    # search | extract
+    capability: Mapped[str] = mapped_column(String(16), default="search", server_default="search")
     # day of month when the quota counter resets
     reset_day: Mapped[int] = mapped_column(Integer, default=1)
     weight: Mapped[int] = mapped_column(Integer, default=1)

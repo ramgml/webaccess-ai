@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.adapters.registry import get_adapter_class
+from app.adapters.registry import get_adapter_class, get_extractor_class
 from app.db.models import Provider, UsageLog
 from app.routing.cooldown import is_cooling
 from app.routing.keys import get_active_key
@@ -65,6 +65,34 @@ async def pick_candidates(session: AsyncSession, category: str) -> list[Provider
         if adapter_cls is None:
             continue
         if adapter_cls.requires_api_key and await get_active_key(session, provider) is None:
+            continue
+        eligible.append(provider)
+
+    usage: dict[int, int] = {}
+    for provider in eligible:
+        usage[provider.id] = await used_in_period(session, provider, now)
+
+    eligible = [p for p in eligible if not is_exhausted(p, usage[p.id])]
+    return order_candidates(eligible, usage)
+
+
+async def pick_extractors(session: AsyncSession) -> list[Provider]:
+    """Eligible extract providers in attempt order (same quota logic as search)."""
+    now = datetime.now(UTC)
+    providers = (
+        await session.scalars(
+            select(Provider).where(Provider.enabled.is_(True), Provider.capability == "extract")
+        )
+    ).all()
+
+    eligible: list[Provider] = []
+    for provider in providers:
+        if is_cooling(provider.id):
+            continue
+        extractor_cls = get_extractor_class(provider.type)
+        if extractor_cls is None:
+            continue
+        if extractor_cls.requires_api_key and await get_active_key(session, provider) is None:
             continue
         eligible.append(provider)
 

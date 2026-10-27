@@ -52,3 +52,37 @@ class BaseProvider:
 
     async def search(self, request: SearchRequest, api_key: str) -> list[SearchResult]:
         raise NotImplementedError
+
+
+@dataclass(slots=True)
+class ExtractResult:
+    """Extracted page content (markdown) or a per-URL error."""
+
+    url: str
+    markdown: str = ""
+    title: str | None = None
+    success: bool = True
+    error: str | None = None
+
+
+class BaseExtractor:
+    """Contract for content extractors (crawl4ai, ...).
+
+    Extraction providers are selected by providers.capability == 'extract'
+    and share the same quota/cooldown machinery as search providers.
+    """
+
+    type: str = ""
+    requires_api_key: bool = False
+
+    def __init__(self, http: httpx.AsyncClient, base_url: str | None = None) -> None:
+        self.http = http
+        self.base_url = base_url
+
+    def _base(self) -> str:
+        if not self.base_url:
+            raise ValueError(f"{self.type}: base_url is not configured")
+        return self.base_url.rstrip("/")
+
+    async def extract(self, urls: list[str], api_key: str) -> list[ExtractResult]:
+        raise NotImplementedError

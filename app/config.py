@@ -9,6 +9,7 @@ class Settings(BaseSettings):
     app_env: str = "dev"
     database_url: str = "postgresql+asyncpg://gateway:gateway@localhost:5432/gateway"
     searxng_url: str = "http://localhost:8080"
+    crawl4ai_url: str = "http://localhost:11235"
     admin_password: str = "change-me"
     fernet_key: str = ""
     auth_header: str = "X-Search-Token"

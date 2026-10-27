@@ -31,6 +31,18 @@ curl -s http://localhost:8000/v1/search \
 Ответ: `provider_used`, `attempts[]` (кто и почему отказал), `results[]`, `took_ms`.
 Провайдер можно задать явно: `"provider": "searxng"` или цепочкой `["tavily","serper"]`.
 
+### Полный текст страниц
+
+```bash
+curl -s http://localhost:8000/v1/extract \
+  -H "X-Search-Token: at_..." \
+  -H "Content-Type: application/json" \
+  -d '{"urls": ["https://example.com/article"]}'
+```
+
+→ `pages[]` с markdown каждого URL (Crawl4AI self-hosted, `capability=extract`).
+Ошибки по отдельным страницам приходят в `pages[].success/error`, а не валят весь запрос.
+
 ## Админка
 
 `http://localhost:8000/admin` — вход по паролю `ADMIN_PASSWORD` из `.env`.

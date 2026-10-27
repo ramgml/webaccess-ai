@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.adapters.base import SearchRequest as ProviderSearchRequest
 from app.adapters.registry import get_adapter_class
 from app.api.auth import require_agent_token
+from app.api.common import classify_error, requested_types
 from app.api.schemas import AttemptModel, ResultModel, SearchRequestModel, SearchResponse
 from app.db.models import AgentToken, ApiKey, Provider
 from app.db.session import get_session
@@ -28,31 +29,6 @@ from app.routing.selector import get_by_type, pick_candidates
 from app.security import decrypt_secret
 
 router = APIRouter()
-
-
-def _requested_types(payload: SearchRequestModel) -> list[str]:
-    if payload.provider is None:
-        return []
-    if isinstance(payload.provider, str):
-        return [payload.provider]
-    return payload.provider
-
-
-def _classify_error(exc: Exception) -> tuple[str, int | None]:
-    if isinstance(exc, httpx.TimeoutException):
-        return "timeout", None
-    if isinstance(exc, httpx.HTTPStatusError):
-        code = exc.response.status_code
-        if code in (402, 403):
-            return "exhausted", code
-        if code == 429:
-            return "rate_limited", code
-        return "http_error", code
-    if isinstance(exc, ValueError):
-        return "config_error", None
-    if isinstance(exc, httpx.HTTPError):
-        return "error", None
-    return "error", None
 
 
 @router.post("/v1/search", response_model=SearchResponse)
@@ -134,7 +110,7 @@ async def search(
             return None
         except Exception as exc:  # noqa: BLE001 - any adapter failure must not kill the chain
             latency_ms = int((time.perf_counter() - attempt_started) * 1000)
-            status, http_status = _classify_error(exc)
+            status, http_status = classify_error(exc)
             if status == "exhausted" and key_row is not None:
                 mark_exhausted(key_row, next_reset(datetime.now(UTC), provider.reset_day))
             cooldown.penalize(provider.id, status)
@@ -168,7 +144,7 @@ async def search(
         ]
 
     explicit: list[Provider] = []
-    for provider_type in _requested_types(payload):
+    for provider_type in requested_types(payload):
         provider = await get_by_type(session, provider_type)
         if provider is None:
             raise HTTPException(status_code=400, detail=f"unknown provider: {provider_type}")

@@ -60,20 +60,25 @@ POST /v1/search  (header X-Search-Token)
   { query, category, language, max_results, time_range?,
     provider?, allow_fallback?=true, timeout_s?=8 }
 → { provider_used, attempts[], results[{title,url,snippet,content?,score}], took_ms }
+
+POST /v1/extract  (header X-Search-Token)
+  { urls[], provider?, allow_fallback?=true, timeout_s?=30 }
+→ { provider_used, attempts[], pages[{url,markdown,title?,success,error?}], took_ms }
+
 GET /v1/stats — остатки квот, доли провайдеров, ошибки. GET /healthz.
 ```
 
 ## БД (PostgreSQL)
-- providers (type, base_url, quota, reset_day, weight, rps, категории, enabled)
-- api_keys (provider_id, ключ Fernet-шифрованный, статус active/exhausted/blocked)
+- providers (type, base_url, quota, capability search|extract, reset_day, weight, rps, категории, enabled)
+- api_keys (provider_id, ключ Fernet-шифрованный, статус active/exhausted/blocked, exhausted_until)
 - agent_tokens (токены агентов для X-Search-Token)
 - usage_log (кто, что, статус, latency) — из него квоты и статистика
 
 ## Этапы
 M1 скелет+compose+GitHub-репо (ramgml/webaccess-ai, private) · M2 /v1/search+searxng
 · M3 адаптеры tavily/serper/brave/exa + round-robin · M4 админка ·
-M5 шифрование+алерты+статистика+бэкапы. Статус: M1–M4 выполнены (поиск, квоты,
-ключи, админка), M5 в работе.
+M5 extract-слой (Crawl4AI) · M6 hardening. Статус: M1–M4 выполнены (поиск, квоты,
+ключи, админка), M5 в работе (код готов, ждём живую проверку Crawl4AI).
 
 ## Правила
 - Секреты — только в .env; в git не попадают никогда (включая примеры реальных ключей).

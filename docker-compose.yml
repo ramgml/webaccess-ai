@@ -24,6 +24,15 @@ services:
       - "127.0.0.1:8080:8080"
     restart: unless-stopped
 
+  crawl4ai:
+    image: unclecode/crawl4ai:latest
+    shm_size: 1g
+    volumes:
+      - crawl4ai_data:/home/appuser/.crawl4ai
+    ports:
+      - "127.0.0.1:11235:11235"
+    restart: unless-stopped
+
   gateway:
     build: .
     env_file:
@@ -32,6 +41,7 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-gateway}:${POSTGRES_PASSWORD:-gateway}@postgres:5432/${POSTGRES_DB:-gateway}
       SEARXNG_URL: http://searxng:8080
+      CRAWL4AI_URL: http://crawl4ai:11235
     depends_on:
       postgres:
         condition: service_healthy
@@ -58,6 +68,7 @@ volumes:
   pgdata:
   caddy_data:
   caddy_config:
+  crawl4ai_data:
 
 networks:
   default:

@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 Category = Literal["general", "news", "images", "videos", "science", "it"]
 TimeRange = Literal["day", "week", "month", "year"]
@@ -38,4 +38,34 @@ class SearchResponse(BaseModel):
     provider_used: str | None = None
     attempts: list[AttemptModel] = []
     results: list[ResultModel] = []
+    took_ms: int = 0
+
+
+class ExtractRequestModel(BaseModel):
+    urls: list[str] = Field(min_length=1, max_length=10)
+    provider: str | list[str] | None = None
+    allow_fallback: bool = True
+    timeout_s: float = Field(default=30.0, ge=2.0, le=120.0)
+
+    @field_validator("urls")
+    @classmethod
+    def _only_http_urls(cls, urls: list[str]) -> list[str]:
+        for url in urls:
+            if not url.startswith(("http://", "https://")):
+                raise ValueError(f"unsupported url: {url}")
+        return urls
+
+
+class ExtractedPage(BaseModel):
+    url: str
+    markdown: str = ""
+    title: str | None = None
+    success: bool = True
+    error: str | None = None
+
+
+class ExtractResponse(BaseModel):
+    provider_used: str | None = None
+    attempts: list[AttemptModel] = []
+    pages: list[ExtractedPage] = []
     took_ms: int = 0

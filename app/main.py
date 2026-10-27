@@ -14,6 +14,7 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from app import __version__
 from app.admin.routes import router as admin_router
+from app.api.extract import router as extract_router
 from app.api.search import router as search_router
 from app.config import settings
 from app.db.session import get_session
@@ -40,6 +41,7 @@ app.add_middleware(
     max_age=12 * 3600,
 )
 app.include_router(search_router)
+app.include_router(extract_router)
 app.include_router(admin_router)
 
 
