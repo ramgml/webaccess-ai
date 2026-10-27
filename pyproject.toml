@@ -27,11 +27,15 @@ dev = [
     "ruff>=0.8",
     "ty>=0.0.1",
     "pre-commit>=4.0",
+    "mcp>=1.30",
 ]
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[project.scripts]
+wai = "app.cli_client:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["app"]

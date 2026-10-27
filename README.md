@@ -55,6 +55,17 @@ JSON-ошибкой — ключ исключается до сброса кво
 Дашборд квот, провайдеры (вкл/выкл, квоты), ключи (добавление/сброс), токены агентов,
 лог запросов. HTMX для инлайн-переключения провайдеров.
 
+## Инструменты для агентов
+
+| Инструмент | Как запустить |
+|---|---|
+| **CLI `wai`** | `uv tool install .` → `wai search "query"`, `wai extract URL`, `wai stats` |
+| **MCP-сервер** | `tools/webaccess_mcp.py` → инструменты `web_search`, `web_extract`, `web_stats` |
+| **Скилл** | `skills/webaccess-ai/SKILL.md` (симлинк в `~/.config/opencode/skills/`) |
+
+Переменные окружения для клиентов: `WAI_URL` (адрес шлюза) и `WAI_TOKEN`
+(агентский токен из `/admin/tokens`).
+
 ## Деплой на VPS
 
 ```bash
