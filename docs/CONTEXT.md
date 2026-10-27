@@ -77,12 +77,13 @@ GET /v1/stats — остатки квот, доли провайдеров, ош
 ## Этапы
 M1 скелет+compose+GitHub-репо (ramgml/webaccess-ai, private) · M2 /v1/search+searxng
 · M3 адаптеры tavily/serper/brave/exa + round-robin · M4 админка ·
-M5 extract-слой (Crawl4AI) · M6 hardening. Статус: M1–M4 выполнены (поиск, квоты,
-ключи, админка); M5 код готов, ждёт живой проверки Crawl4AI; M6 выполнен
-(/v1/stats, webhook-алерты, бэкап Postgres).
+M5 extract-слой (Crawl4AI) · M6 hardening. Статус: M1–M6 выполнены и проверены
+живьём: поиск через SearXNG, фоллбек платных провайдеров, админка, `/v1/extract`
+через self-hosted Crawl4AI (0.27s, markdown), `/v1/stats`, алерты, бэкапы.
 
 ## Правила
 - Секреты — только в .env; в git не попадают никогда (включая примеры реальных ключей).
 - Код, идентификаторы, комментарии — en; документация и общение — ru.
-- Перед коммитом: ruff format + ruff check + ty check + pytest — всё зелёное.
+- Перед коммитом pre-commit (установлен в .git/hooks) гоняет ruff format/check,
+  ty check, pytest, check-yaml — всё должно быть зелёным.
 - Ответ API всегда содержит provider_used и attempts — прозрачность маршрутизации.

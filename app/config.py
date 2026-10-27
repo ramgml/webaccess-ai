@@ -10,6 +10,8 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+asyncpg://gateway:gateway@localhost:5432/gateway"
     searxng_url: str = "http://localhost:8080"
     crawl4ai_url: str = "http://localhost:11235"
+    # shared bearer token for the self-hosted Crawl4AI server (required by it)
+    crawl4ai_token: str = ""
     admin_password: str = "change-me"
     fernet_key: str = ""
     auth_header: str = "X-Search-Token"

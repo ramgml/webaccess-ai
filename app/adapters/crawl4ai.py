@@ -41,6 +41,9 @@ class Crawl4AIExtractor(BaseExtractor):
 
     async def extract(self, urls: list[str], api_key: str) -> list[ExtractResult]:
         semaphore = asyncio.Semaphore(MAX_CONCURRENCY)
+        headers: dict[str, str] = {}
+        if settings.crawl4ai_token:
+            headers["Authorization"] = f"Bearer {settings.crawl4ai_token}"
 
         async def extract_one(url: str) -> ExtractResult:
             async with semaphore:
@@ -52,6 +55,7 @@ class Crawl4AIExtractor(BaseExtractor):
                             "browser_config": _BROWSER_CONFIG,
                             "crawler_config": _CRAWLER_CONFIG,
                         },
+                        headers=headers,
                     )
                     response.raise_for_status()
                     payload: Any = response.json()

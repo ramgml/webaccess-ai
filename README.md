@@ -70,7 +70,21 @@ docker compose run --rm gateway uv run --no-dev alembic upgrade head
 `ALERT_WEBHOOK_URL` в `.env` — JSON-POST при исчерпании квоты провайдера
 (`{"event":"key_exhausted","provider":"tavily","until":"..."}`). Пусто = выключено.
 
+### Crawl4AI
+
+Сервис требует `CRAWL4AI_API_TOKEN` (иначе образ намеренно слушает только loopback
+и published-порты не работают). Сгенерировать: `openssl rand -hex 24`, вписать в `.env`.
+Для запуска gateway вне docker добавьте тот же токен как `CRAWL4AI_TOKEN`.
+
 ## Команды качества (перед каждым коммитом)
+
+```bash
+uv run pre-commit install     # один раз: вешает хуки на git commit
+uv run pre-commit run --all-files
+```
+
+Хуки: ruff (fix + format), ty, pytest, check-yaml, защита от больших файлов.
+То же можно гонять вручную:
 
 ```bash
 uv run ruff format .

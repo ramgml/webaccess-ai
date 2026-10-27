@@ -71,3 +71,18 @@ async def test_extract_missing_markdown_is_error() -> None:
 
     assert results[0].success is False
     assert results[0].error == "no markdown in crawl4ai response"
+
+
+async def test_extract_sends_bearer_token_when_configured(monkeypatch) -> None:
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "crawl4ai_token", "secret-token")
+
+    with respx.mock(base_url=BASE_URL) as mock:
+        route = mock.post("/crawl").mock(side_effect=_handler)
+        async with httpx.AsyncClient() as http:
+            await Crawl4AIExtractor(http, base_url=BASE_URL).extract(
+                ["https://ok.example"], api_key=""
+            )
+
+    assert route.calls[0].request.headers["Authorization"] == "Bearer secret-token"

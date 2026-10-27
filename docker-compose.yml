@@ -27,10 +27,21 @@ services:
   crawl4ai:
     image: unclecode/crawl4ai:latest
     shm_size: 1g
-    volumes:
-      - crawl4ai_data:/home/appuser/.crawl4ai
+    user: "appuser"
+    environment:
+      # Required: without a token the server binds loopback and (by design)
+      # refuses published ports. Generate: openssl rand -hex 24
+      CRAWL4AI_API_TOKEN: ${CRAWL4AI_API_TOKEN:?set CRAWL4AI_API_TOKEN in .env}
+    tmpfs:
+      - /home/appuser/.crawl4ai:uid=999,gid=999,mode=0700
     ports:
       - "127.0.0.1:11235:11235"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:11235/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
     restart: unless-stopped
 
   gateway:
@@ -42,6 +53,7 @@ services:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-gateway}:${POSTGRES_PASSWORD:-gateway}@postgres:5432/${POSTGRES_DB:-gateway}
       SEARXNG_URL: http://searxng:8080
       CRAWL4AI_URL: http://crawl4ai:11235
+      CRAWL4AI_TOKEN: ${CRAWL4AI_API_TOKEN:?set CRAWL4AI_API_TOKEN in .env}
     depends_on:
       postgres:
         condition: service_healthy
@@ -68,7 +80,6 @@ volumes:
   pgdata:
   caddy_data:
   caddy_config:
-  crawl4ai_data:
 
 networks:
   default:
