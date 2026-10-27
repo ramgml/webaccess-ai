@@ -16,6 +16,20 @@ uv run uvicorn app.main:app --reload
 # → http://localhost:8000/healthz
 ```
 
+## API
+
+```bash
+uv run python -m app.cli create-token "my agent"   # токен показывается один раз
+
+curl -s http://localhost:8000/v1/search \
+  -H "X-Search-Token: at_..." \
+  -H "Content-Type: application/json" \
+  -d '{"query": "searxng", "max_results": 3}'
+```
+
+Ответ: `provider_used`, `attempts[]` (кто и почему отказал), `results[]`, `took_ms`.
+Провайдер можно задать явно: `"provider": "searxng"` или цепочкой `["tavily","serper"]`.
+
 ## Деплой на VPS
 
 ```bash

@@ -1,16 +1,35 @@
 """FastAPI application entrypoint."""
 
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from typing import Annotated
 
+import httpx
 from fastapi import Depends, FastAPI, HTTPException
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import __version__
+from app.api.search import router as search_router
 from app.db.session import get_session
 
-app = FastAPI(title="webaccess-ai search gateway", version=__version__)
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
+    app.state.http = httpx.AsyncClient(
+        timeout=httpx.Timeout(10.0, connect=5.0),
+        follow_redirects=True,
+        headers={"User-Agent": f"webaccess-ai/{__version__}"},
+    )
+    try:
+        yield
+    finally:
+        await app.state.http.aclose()
+
+
+app = FastAPI(title="webaccess-ai search gateway", version=__version__, lifespan=lifespan)
+app.include_router(search_router)
 
 
 @app.get("/healthz")

@@ -1,0 +1,41 @@
+"""Request/response schemas for the public API."""
+
+from typing import Literal
+
+from pydantic import BaseModel, Field
+
+Category = Literal["general", "news", "images", "videos", "science", "it"]
+TimeRange = Literal["day", "week", "month", "year"]
+
+
+class SearchRequestModel(BaseModel):
+    query: str = Field(min_length=1, max_length=2048)
+    category: Category = "general"
+    language: str = Field(default="ru", min_length=2, max_length=16)
+    max_results: int = Field(default=5, ge=1, le=20)
+    time_range: TimeRange | None = None
+    # explicit provider or fallback chain, bypassing round-robin
+    provider: str | list[str] | None = None
+    allow_fallback: bool = True
+    timeout_s: float = Field(default=8.0, ge=1.0, le=30.0)
+
+
+class ResultModel(BaseModel):
+    title: str
+    url: str
+    snippet: str = ""
+    content: str | None = None
+    score: float | None = None
+
+
+class AttemptModel(BaseModel):
+    provider: str
+    status: str
+    detail: str | None = None
+
+
+class SearchResponse(BaseModel):
+    provider_used: str | None = None
+    attempts: list[AttemptModel] = []
+    results: list[ResultModel] = []
+    took_ms: int = 0

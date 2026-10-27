@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 
+import httpx
+
 
 @dataclass(slots=True)
 class SearchResult:
@@ -29,12 +31,18 @@ class BaseProvider:
     """Contract every provider adapter implements.
 
     Concrete adapters set `type` (matches providers.type in DB) and
-    implement `search()`. HTTP mechanics (timeouts, retries, rps limiting)
-    are handled by the routing layer, not by adapters.
+    implement `search()`. Routing concerns (quotas, cooldowns, round-robin)
+    live in app/routing, not in adapters.
     """
 
     type: str = ""
     supported_categories: tuple[str, ...] = ("general",)
+    # providers that work without a key (self-hosted searxng, crawl4ai)
+    requires_api_key: bool = True
+
+    def __init__(self, http: httpx.AsyncClient, base_url: str | None = None) -> None:
+        self.http = http
+        self.base_url = base_url
 
     async def search(self, request: SearchRequest, api_key: str) -> list[SearchResult]:
         raise NotImplementedError
