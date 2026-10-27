@@ -69,3 +69,20 @@ class ExtractResponse(BaseModel):
     attempts: list[AttemptModel] = []
     pages: list[ExtractedPage] = []
     took_ms: int = 0
+
+
+class ProviderStatusModel(BaseModel):
+    type: str
+    capability: str
+    enabled: bool
+    used: int
+    quota: int | None = None
+    remaining: int | None = None
+    cooling: bool = False
+
+
+class StatsResponse(BaseModel):
+    providers: list[ProviderStatusModel] = []
+    today_total: int = 0
+    today_ok: int = 0
+    today_errors: int = 0
