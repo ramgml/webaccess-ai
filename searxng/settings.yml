@@ -1,8 +1,9 @@
 use_default_settings: true
 
 server:
-  # Замените: openssl rand -hex 32 (дублируется в .env -> SEARXNG_SECRET)
-  secret_key: "CHANGE_ME_ultrasecret"
+  # Секрет подписи cookies. При деплое заменить однократно:
+  #   sed -i "s/CHANGE_ME_secret/$(openssl rand -hex 32)/" searxng/settings.yml
+  secret_key: "CHANGE_ME_secret"
   # Приватный инстанс за token-auth gateway: лимитер не нужен и режет API-клиентов
   limiter: false
   image_proxy: false
@@ -17,7 +18,7 @@ search:
 outgoing:
   request_timeout: 2.0
   max_request_timeout: 6.0
-  extra_proxy_timeout: 4.0
+  extra_proxy_timeout: 4
 
 engines:
   # --- general ---

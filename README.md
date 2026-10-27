@@ -16,6 +16,15 @@ uv run uvicorn app.main:app --reload
 # → http://localhost:8000/healthz
 ```
 
+## Деплой на VPS
+
+```bash
+cp .env.example .env            # заполнить секреты
+openssl rand -hex 32            # вставить в searxng/settings.yml -> server.secret_key
+docker compose up -d --build
+docker compose run --rm gateway uv run --no-dev alembic upgrade head
+```
+
 ## Команды качества (перед каждым коммитом)
 
 ```bash

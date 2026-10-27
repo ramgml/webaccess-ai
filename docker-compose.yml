@@ -12,17 +12,23 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+    ports:
+      - "127.0.0.1:5432:5432"
     restart: unless-stopped
 
   searxng:
     image: searxng/searxng:latest
     volumes:
       - ./searxng:/etc/searxng:ro
+    ports:
+      - "127.0.0.1:8080:8080"
     restart: unless-stopped
 
   gateway:
     build: .
-    env_file: .env
+    env_file:
+      - path: .env
+        required: false
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-gateway}:${POSTGRES_PASSWORD:-gateway}@postgres:5432/${POSTGRES_DB:-gateway}
       SEARXNG_URL: http://searxng:8080
@@ -52,3 +58,9 @@ volumes:
   pgdata:
   caddy_data:
   caddy_config:
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 10.77.0.0/24
