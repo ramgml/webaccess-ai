@@ -1,0 +1,49 @@
+use_default_settings: true
+
+server:
+  # Замените: openssl rand -hex 32 (дублируется в .env -> SEARXNG_SECRET)
+  secret_key: "CHANGE_ME_ultrasecret"
+  # Приватный инстанс за token-auth gateway: лимитер не нужен и режет API-клиентов
+  limiter: false
+  image_proxy: false
+
+search:
+  default_lang: "ru"
+  # json обязателен: без него API-запросы формата json получают 403
+  formats:
+    - html
+    - json
+
+outgoing:
+  request_timeout: 2.0
+  max_request_timeout: 6.0
+  extra_proxy_timeout: 4.0
+
+engines:
+  # --- general ---
+  - { name: duckduckgo, disabled: false }
+  - { name: bing, disabled: false }
+  - { name: brave, disabled: false }
+  - { name: qwant, disabled: false }
+  - { name: mojeek, disabled: false }
+  - { name: marginalia, disabled: false }
+  - { name: wikipedia, disabled: false }
+  # Google капчится с датацентровых IP: включайте осознанно
+  - { name: google, disabled: true }
+
+  # --- images / videos / news ---
+  - { name: bing images, disabled: false }
+  - { name: duckduckgo images, disabled: false }
+  - { name: qwant images, disabled: false }
+  - { name: bing videos, disabled: false }
+  - { name: duckduckgo videos, disabled: false }
+  - { name: bing news, disabled: false }
+  - { name: duckduckgo news, disabled: false }
+
+  # --- science / it ---
+  - { name: arxiv, disabled: false }
+  - { name: semantic scholar, disabled: false }
+  - { name: pubmed, disabled: false }
+  - { name: openalex, disabled: false }
+  - { name: stackoverflow, disabled: false }
+  - { name: github, disabled: false }

@@ -1,0 +1,4 @@
+{$SEARCH_DOMAIN::80} {
+	encode zstd gzip
+	reverse_proxy gateway:8000
+}
