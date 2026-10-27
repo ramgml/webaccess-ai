@@ -26,6 +26,7 @@ dev = [
     "respx>=0.21",
     "ruff>=0.8",
     "ty>=0.0.1",
+    "pre-commit>=4.0",
 ]
 
 [build-system]
