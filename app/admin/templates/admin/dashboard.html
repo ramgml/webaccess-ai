@@ -1,0 +1,52 @@
+{% extends "admin/base.html" %}
+{% block title %}Дашборд — webaccess-ai{% endblock %}
+{% block content %}
+<h1>Дашборд</h1>
+
+<div class="cards">
+  <div class="card"><div class="num">{{ daily.total }}</div><div class="lbl">попыток сегодня</div></div>
+  <div class="card"><div class="num">{{ daily.ok }}</div><div class="lbl">успешных</div></div>
+  <div class="card"><div class="num">{{ daily.errors }}</div><div class="lbl">ошибок</div></div>
+</div>
+
+<h1>Квоты провайдеров</h1>
+<table>
+  <thead><tr><th>Провайдер</th><th>Использовано</th><th>Осталось</th><th>Ключи</th><th>Статус</th></tr></thead>
+  <tbody>
+  {% for stat in stats %}
+    <tr>
+      <td><strong>{{ stat.provider.type }}</strong><div class="muted">{{ stat.provider.name }}</div></td>
+      <td>
+        {% if stat.provider.monthly_quota is none %}∞{% else %}{{ stat.used }} / {{ stat.provider.monthly_quota }}{% endif %}
+        {% if stat.ratio is not none %}
+        <div class="bar"><span style="width: {{ (stat.ratio * 100) | int if stat.ratio < 1 else 100 }}%"></span></div>
+        {% endif %}
+      </td>
+      <td>{% if stat.remaining is none %}∞{% else %}{{ stat.remaining }}{% endif %}</td>
+      <td>{{ stat.active_keys }}</td>
+      <td>
+        {% if not stat.provider.enabled %}<span class="badge off">off</span>
+        {% elif stat.ratio is not none and stat.ratio >= 1 %}<span class="badge bad">exhausted</span>
+        {% else %}<span class="badge ok">on</span>{% endif %}
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+
+<h1 style="margin-top:24px">Последние запросы</h1>
+<table>
+  <thead><tr><th>Время</th><th>Провайдер</th><th>Запрос</th><th>Статус</th><th>ms</th></tr></thead>
+  <tbody>
+  {% for log, provider_type in recent %}
+    <tr>
+      <td class="muted">{{ log.created_at.strftime("%m-%d %H:%M:%S") if log.created_at else "" }}</td>
+      <td>{{ provider_type or "—" }}</td>
+      <td class="muted">{{ log.query[:80] }}</td>
+      <td><span class="badge {{ 'ok' if log.status in ('ok', 'empty') else 'bad' }}">{{ log.status }}</span></td>
+      <td class="muted">{{ log.latency_ms or "" }}</td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

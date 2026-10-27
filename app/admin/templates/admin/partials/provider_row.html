@@ -1,0 +1,26 @@
+<tr id="provider-{{ stat.provider.id }}">
+  <td><strong>{{ stat.provider.type }}</strong><div class="muted">{{ stat.provider.name }}</div></td>
+  <td>
+    {% if stat.provider.monthly_quota is none %}∞{% else %}
+      {{ stat.used }} / {{ stat.provider.monthly_quota }}
+      <div class="bar"><span style="width: {{ (stat.ratio * 100) | int if stat.ratio < 1 else 100 }}%"></span></div>
+    {% endif %}
+  </td>
+  <td>{{ stat.active_keys }}</td>
+  <td>
+    {% if stat.provider.enabled %}<span class="badge ok">on</span>{% else %}<span class="badge off">off</span>{% endif %}
+  </td>
+  <td>
+    <button class="btn"
+            hx-post="/admin/providers/{{ stat.provider.id }}/toggle"
+            hx-target="#provider-{{ stat.provider.id }}"
+            hx-swap="outerHTML">{{ "off" if stat.provider.enabled else "on" }}</button>
+    <form method="post" action="/admin/providers/{{ stat.provider.id }}/update" class="inline">
+      <input name="monthly_quota" size="6" placeholder="quota"
+             value="{{ stat.provider.monthly_quota if stat.provider.monthly_quota is not none else '' }}">
+      <input name="weight" size="2" title="weight" value="{{ stat.provider.weight or 1 }}">
+      <input name="reset_day" size="2" title="reset day" value="{{ stat.provider.reset_day or 1 }}">
+      <button class="btn">save</button>
+    </form>
+  </td>
+</tr>

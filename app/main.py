@@ -6,12 +6,16 @@ from typing import Annotated
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException
+from fastapi.responses import RedirectResponse
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
+from starlette.middleware.sessions import SessionMiddleware
 
 from app import __version__
+from app.admin.routes import router as admin_router
 from app.api.search import router as search_router
+from app.config import settings
 from app.db.session import get_session
 
 
@@ -29,7 +33,19 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
 
 app = FastAPI(title="webaccess-ai search gateway", version=__version__, lifespan=lifespan)
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=settings.fernet_key or "dev-insecure",
+    session_cookie="webaccess_admin",
+    max_age=12 * 3600,
+)
 app.include_router(search_router)
+app.include_router(admin_router)
+
+
+@app.get("/")
+async def index() -> RedirectResponse:
+    return RedirectResponse("/admin")
 
 
 @app.get("/healthz")

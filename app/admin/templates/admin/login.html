@@ -1,0 +1,15 @@
+{% extends "admin/base.html" %}
+{% block title %}Вход — webaccess-ai{% endblock %}
+{% block content %}
+<div class="login-box">
+  <h1>webaccess-ai</h1>
+  <div class="panel">
+    {% if error %}<div class="error">{{ error }}</div>{% endif %}
+    <form method="post" action="/admin/login">
+      <label class="lbl muted">Пароль администратора</label><br>
+      <input type="password" name="password" autofocus style="width:100%; margin:8px 0 12px">
+      <button class="btn" style="width:100%">Войти</button>
+    </form>
+  </div>
+</div>
+{% endblock %}

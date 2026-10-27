@@ -1,0 +1,37 @@
+{% extends "admin/base.html" %}
+{% block title %}Токены — webaccess-ai{% endblock %}
+{% block content %}
+<h1>Токены агентов</h1>
+
+{% if created_token %}
+<div class="panel">
+  <div class="muted">Токен создан. Скопируйте сейчас — больше он не покажется:</div>
+  <div class="token-once">{{ created_token }}</div>
+</div>
+{% endif %}
+
+<div class="panel">
+  <form method="post" action="/admin/tokens" class="inline">
+    <input name="comment" placeholder="комментарий: какой агент" style="width: 320px" autocomplete="off">
+    <button class="btn">Создать токен</button>
+  </form>
+</div>
+
+<table>
+  <thead><tr><th>Комментарий</th><th>Создан</th><th>Статус</th><th>Действия</th></tr></thead>
+  <tbody>
+  {% for token in tokens %}
+    <tr>
+      <td>{{ token.comment or "—" }}</td>
+      <td class="muted">{{ token.created_at.strftime("%Y-%m-%d %H:%M") if token.created_at else "" }}</td>
+      <td>{% if token.enabled %}<span class="badge ok">enabled</span>{% else %}<span class="badge off">disabled</span>{% endif %}</td>
+      <td>
+        <form method="post" action="/admin/tokens/{{ token.id }}/toggle" class="inline">
+          <button class="btn">{{ "disable" if token.enabled else "enable" }}</button>
+        </form>
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

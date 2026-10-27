@@ -1,0 +1,13 @@
+{% extends "admin/base.html" %}
+{% block title %}Провайдеры — webaccess-ai{% endblock %}
+{% block content %}
+<h1>Провайдеры</h1>
+<table>
+  <thead><tr><th>Провайдер</th><th>Квота (месяц)</th><th>Ключи</th><th>Статус</th><th>Действия</th></tr></thead>
+  <tbody>
+  {% for stat in stats %}
+    {% include "admin/partials/provider_row.html" %}
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

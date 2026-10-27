@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}webaccess-ai{% endblock %}</title>
+<script src="https://unpkg.com/htmx.org@2.0.4" defer></script>
+<style>
+  :root {
+    --bg: #0d1117; --card: #161b22; --border: #30363d; --text: #e6edf3;
+    --muted: #8b949e; --accent: #58a6ff; --ok: #3fb950; --bad: #f85149; --warn: #d29922;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.5 -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { display: flex; align-items: center; gap: 24px; padding: 14px 24px;
+           border-bottom: 1px solid var(--border); background: #010409; }
+  .brand { font-weight: 700; font-size: 16px; }
+  .brand .sub { color: var(--muted); font-weight: 400; font-size: 12px; margin-left: 6px; }
+  nav a { color: var(--muted); text-decoration: none; margin-right: 16px; }
+  nav a:hover { color: var(--text); }
+  main { max-width: 1100px; margin: 24px auto; padding: 0 24px; }
+  h1 { font-size: 20px; margin: 0 0 16px; }
+  .cards { display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 24px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+          padding: 14px 18px; min-width: 150px; }
+  .card .num { font-size: 24px; font-weight: 700; }
+  .card .lbl { color: var(--muted); font-size: 12px; }
+  table { width: 100%; border-collapse: collapse; background: var(--card);
+          border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--border);
+           vertical-align: top; }
+  th { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  tr:last-child td { border-bottom: none; }
+  .muted { color: var(--muted); }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px;
+           border: 1px solid var(--border); }
+  .badge.ok { color: var(--ok); border-color: var(--ok); }
+  .badge.bad { color: var(--bad); border-color: var(--bad); }
+  .badge.warn { color: var(--warn); border-color: var(--warn); }
+  .badge.off { color: var(--muted); }
+  .bar { height: 6px; background: #21262d; border-radius: 3px; margin-top: 6px; width: 140px; }
+  .bar span { display: block; height: 100%; border-radius: 3px; background: var(--accent); }
+  .btn { background: #21262d; color: var(--text); border: 1px solid var(--border);
+         border-radius: 6px; padding: 4px 10px; cursor: pointer; font-size: 13px; }
+  .btn:hover { border-color: var(--accent); }
+  .btn.danger:hover { border-color: var(--bad); color: var(--bad); }
+  input, select { background: #0d1117; color: var(--text); border: 1px solid var(--border);
+                  border-radius: 6px; padding: 5px 8px; font-size: 13px; }
+  form.inline { display: inline-flex; gap: 6px; align-items: center; }
+  .panel { background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+           padding: 16px; margin-bottom: 24px; }
+  .token-once { font-family: ui-monospace, monospace; background: #0d1117; padding: 10px;
+                border-radius: 6px; border: 1px dashed var(--warn); word-break: break-all; }
+  .error { color: var(--bad); margin-bottom: 12px; }
+  .login-box { max-width: 340px; margin: 120px auto; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+{% if request.session.get("admin") %}
+<header>
+  <div class="brand">webaccess-ai <span class="sub">search gateway</span></div>
+  <nav>
+    <a href="/admin">Дашборд</a>
+    <a href="/admin/providers">Провайдеры</a>
+    <a href="/admin/keys">Ключи</a>
+    <a href="/admin/tokens">Токены</a>
+    <a href="/admin/log">Лог</a>
+  </nav>
+  <form method="post" action="/admin/logout" style="margin-left:auto">
+    <button class="btn">Выйти</button>
+  </form>
+</header>
+{% endif %}
+<main>
+{% block content %}{% endblock %}
+</main>
+</body>
+</html>

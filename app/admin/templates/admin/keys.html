@@ -1,0 +1,44 @@
+{% extends "admin/base.html" %}
+{% block title %}Ключи — webaccess-ai{% endblock %}
+{% block content %}
+<h1>API-ключи провайдеров</h1>
+
+<div class="panel">
+  <form method="post" action="/admin/keys" class="inline">
+    <select name="provider_id">
+      {% for provider in providers %}
+      <option value="{{ provider.id }}">{{ provider.type }}</option>
+      {% endfor %}
+    </select>
+    <input name="api_key" placeholder="вставьте ключ" style="width: 360px" autocomplete="off">
+    <button class="btn">Добавить ключ</button>
+  </form>
+  <div class="muted" style="margin-top:8px">Ключ шифруется (Fernet) и в открытом виде не показывается.</div>
+</div>
+
+<table>
+  <thead><tr><th>Провайдер</th><th>Ключ</th><th>Статус</th><th>До</th><th>Действия</th></tr></thead>
+  <tbody>
+  {% for key, provider_type in keys %}
+    <tr>
+      <td>{{ provider_type or key.provider_id }}</td>
+      <td class="muted">{{ key.key_mask }}</td>
+      <td>
+        {% if key.status == "active" %}<span class="badge ok">active</span>
+        {% elif key.status == "exhausted" %}<span class="badge warn">exhausted</span>
+        {% else %}<span class="badge bad">{{ key.status }}</span>{% endif %}
+      </td>
+      <td class="muted">{{ key.exhausted_until.strftime("%Y-%m-%d %H:%M") if key.exhausted_until else "" }}</td>
+      <td>
+        <form method="post" action="/admin/keys/{{ key.id }}/reset" class="inline">
+          <button class="btn">reset</button>
+        </form>
+        <form method="post" action="/admin/keys/{{ key.id }}/delete" class="inline">
+          <button class="btn danger">delete</button>
+        </form>
+      </td>
+    </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

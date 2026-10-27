@@ -20,7 +20,7 @@ from app.routing.quotas import is_exhausted, period_start, usage_ratio
 QUOTA_STATUSES = ("ok", "empty")
 
 
-async def _used_in_period(session: AsyncSession, provider: Provider, now: datetime) -> int:
+async def used_in_period(session: AsyncSession, provider: Provider, now: datetime) -> int:
     start = period_start(now, provider.reset_day)
     count = await session.scalar(
         select(func.count(UsageLog.id)).where(
@@ -70,7 +70,7 @@ async def pick_candidates(session: AsyncSession, category: str) -> list[Provider
 
     usage: dict[int, int] = {}
     for provider in eligible:
-        usage[provider.id] = await _used_in_period(session, provider, now)
+        usage[provider.id] = await used_in_period(session, provider, now)
 
     eligible = [p for p in eligible if not is_exhausted(p, usage[p.id])]
     return order_candidates(eligible, usage)
