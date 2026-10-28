@@ -40,12 +40,16 @@ curl -s http://localhost:8000/v1/extract \
   -d '{"urls": ["https://example.com/article"]}'
 ```
 
-→ `pages[]` с markdown каждого URL (Crawl4AI self-hosted, `capability=extract`).
-Ошибки по отдельным страницам приходят в `pages[].success/error`, а не валят весь запрос.
+→ `pages[]` с markdown каждого URL.
+Цепочка по каждой странице: сначала обычный HTTP-запрос + trafilatura (0.3–2 с,
+основной контент без навигации), и только если страница не прочиталась (JS-рендер,
+антибот, пустое тело) — она уходит в Crawl4AI с браузером. Ошибки по отдельным
+страницам приходят в `pages[].success/error`, а не валят весь запрос.
 
 ### Статусы попыток
 
-`ok` · `empty` · `timeout` · `rate_limited` (429, кулдаун) · `exhausted` (402/403 с
+`ok` · `partial` (часть страниц прочитана, остальные ушли дальше по цепочке) ·
+`empty` · `timeout` · `rate_limited` (429, кулдаун) · `exhausted` (402/403 с
 JSON-ошибкой — ключ исключается до сброса квоты) · `blocked` (403 с HTML-страницей:
 геоблок/Cloudflare — ключ НЕ сжигается, кулдаун 5 мин) · `no_key` · `http_error`.
 

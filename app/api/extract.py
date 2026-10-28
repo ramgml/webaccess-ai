@@ -70,7 +70,6 @@ async def extract(
     timeout_s = effective_timeout(payload.timeout_s, len(payload.urls))
     attempts: list[AttemptModel] = []
     tried: set[int] = set()
-    last_payload: tuple[Provider, list[ExtractedPage]] | None = None
     query_repr = ", ".join(payload.urls)[:200]
 
     def note(
@@ -95,8 +94,10 @@ async def extract(
 
     async def try_provider(
         provider: Provider,
-    ) -> tuple[Provider, list[ExtractedPage]] | None:
-        nonlocal last_payload
+        urls: list[str],
+        remaining_s: float,
+    ) -> list[ExtractedPage] | None:
+        """Run one extractor on the still-missing urls; None means it never ran."""
         if provider.id in tried:
             return None
         tried.add(provider.id)
@@ -122,8 +123,8 @@ async def extract(
         extractor = extractor_cls(http, base_url=provider.base_url)
         attempt_started = time.perf_counter()
         try:
-            async with asyncio.timeout(timeout_s):
-                results = await extractor.extract(payload.urls, api_key=api_key)
+            async with asyncio.timeout(remaining_s):
+                results = await extractor.extract(urls, api_key=api_key)
         except TimeoutError:
             latency_ms = int((time.perf_counter() - attempt_started) * 1000)
             cooldown.penalize(provider.id, "timeout")
@@ -162,21 +163,22 @@ async def extract(
             )
             for result in results
         ]
+        served = sum(1 for page in pages if page.success)
 
-        if not any(page.success for page in pages):
+        if served == 0:
             cooldown.penalize(provider.id, "error")
-            last_payload = (provider, pages)
             note(
                 provider,
                 "error",
                 detail=pages[0].error if pages else None,
                 latency_ms=latency_ms,
             )
-            return None
+            return pages
 
         cooldown.clear(provider.id)
-        note(provider, "ok", latency_ms=latency_ms)
-        return provider, pages
+        status = "ok" if served == len(pages) else "partial"
+        note(provider, status, latency_ms=latency_ms)
+        return pages
 
     explicit: list[Provider] = []
     for provider_type in requested_types(payload):
@@ -189,8 +191,8 @@ async def extract(
             )
         explicit.append(provider)
 
-    ordered = explicit if explicit else await pick_extractors(session)
-    if not ordered:
+    candidates = explicit if explicit else await pick_extractors(session)
+    if not candidates:
         # Distinguish "nothing configured" from "everything is cooling down after
         # a failure": the caller can retry the second case instead of giving up.
         retry_after_s = await cooling_retry_after(session)
@@ -205,29 +207,50 @@ async def extract(
             )
         raise HTTPException(status_code=503, detail="no extract providers available")
 
-    outcome: tuple[Provider, list[ExtractedPage]] | None = None
-    for provider in ordered:
-        outcome = await try_provider(provider)
-        if outcome is not None:
-            break
+    if explicit and payload.allow_fallback:
+        seen = {provider.id for provider in explicit}
+        candidates = [
+            *explicit,
+            *(provider for provider in await pick_extractors(session) if provider.id not in seen),
+        ]
 
-    if outcome is None and explicit and payload.allow_fallback:
-        for provider in await pick_extractors(session):
-            outcome = await try_provider(provider)
-            if outcome is not None:
-                break
+    # The chain is per page: a plain HTTP fetch handles static pages, and only
+    # the pages it could not read are retried in the browser.
+    deadline = started + timeout_s
+    collected: dict[str, ExtractedPage] = {}
+    failures: dict[str, ExtractedPage] = {}
+    served_by: list[Provider] = []
+
+    for provider in candidates:
+        pending = [url for url in payload.urls if url not in collected]
+        if not pending:
+            break
+        remaining_s = deadline - time.perf_counter()
+        if remaining_s <= 0:
+            note(provider, "timeout", detail="request budget exhausted")
+            break
+        pages = await try_provider(provider, pending, remaining_s)
+        if not pages:
+            continue
+        for page in pages:
+            if page.success:
+                collected[page.url] = page
+            else:
+                failures[page.url] = page
+        if any(page.success for page in pages):
+            served_by.append(provider)
 
     await session.commit()
     took_ms = int((time.perf_counter() - started) * 1000)
 
-    if outcome is not None:
-        used, pages = outcome
-        return ExtractResponse(
-            provider_used=used.type, attempts=attempts, pages=pages, took_ms=took_ms
-        )
-
-    if last_payload is not None:
-        used, pages = last_payload
+    if collected or failures:
+        pages = [
+            collected.get(url)
+            or failures.get(url)
+            or ExtractedPage(url=url, success=False, error="not attempted")
+            for url in payload.urls
+        ]
+        used = served_by[0] if served_by else candidates[0]
         return ExtractResponse(
             provider_used=used.type, attempts=attempts, pages=pages, took_ms=took_ms
         )

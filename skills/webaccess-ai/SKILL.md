@@ -1,6 +1,6 @@
 ---
 name: webaccess-ai
-description: Веб-поиск и извлечение полного текста страниц через собственный шлюз webaccess-ai (round-robin Tavily/Serper/Exa + SearXNG как fallback, Crawl4AI для markdown). Используй, когда нужен веб-поиск, свежие новости, картинки, научные статьи или чтение статьи целиком, а также когда надо проверить остатки квот поисковых API.
+description: Веб-поиск и извлечение полного текста страниц через собственный шлюз webaccess-ai (round-robin Tavily/Serper/Exa + SearXNG как fallback, HTTP+trafilatura и Crawl4AI для markdown). Используй, когда нужен веб-поиск, свежие новости, картинки, научные статьи или чтение статьи целиком, а также когда надо проверить остатки квот поисковых API.
 ---
 
 # webaccess-ai — поиск и извлечение страниц
@@ -89,6 +89,8 @@ curl -s "$WAI_URL/v1/stats" -H "X-Search-Token: $WAI_TOKEN"
 
 - Поиск: `provider_used`, `attempts[]` (кто и почему отказал), `results[]`, `took_ms`.
 - Extract: `pages[]` с `markdown`, `title`, `success`/`error` по каждому URL (до 10).
+  Сначала пробуется обычный HTTP (быстро, 1–2 с), браузер Crawl4AI подключается
+  только для страниц, которые не прочитались (JS, антибот, пустое тело).
 - Категории: `general`, `news`, `images`, `videos`, `science`, `it`.
   Картинки/видео/наука идут через SearXNG (платные их не умеют).
 - Статусы попыток: `ok`, `empty`, `timeout`, `rate_limited`, `exhausted` (квота

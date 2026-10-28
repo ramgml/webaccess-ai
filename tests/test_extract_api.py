@@ -1,5 +1,6 @@
 """API tests for /v1/extract with mocked dependencies and provider HTTP."""
 
+import json
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
@@ -63,29 +64,43 @@ def make_tavily() -> Provider:
     )
 
 
+def make_http() -> Provider:
+    return Provider(
+        id=4,
+        type="http",
+        name="Plain HTTP fetch",
+        base_url=None,
+        monthly_quota=None,
+        capability="extract",
+        reset_day=1,
+        weight=10,
+        rps_limit=None,
+        categories=[],
+        enabled=True,
+    )
+
+
 @pytest.fixture()
 def fake_session() -> FakeSession:
     return FakeSession()
 
 
-@pytest.fixture()
-def client(monkeypatch: pytest.MonkeyPatch, fake_session: FakeSession) -> Iterator[TestClient]:
-    crawl = make_crawl4ai()
-
+def _install_overrides(
+    monkeypatch: pytest.MonkeyPatch, fake_session: FakeSession, providers: list[Provider]
+) -> None:
     async def fake_pick_extractors(session: AsyncSession) -> list[Provider]:
         # mirror the real selector, which skips providers on cooldown
-        return [] if cooldown.is_cooling(crawl.id) else [crawl]
+        return [p for p in providers if not cooldown.is_cooling(p.id)]
 
     async def fake_extract_providers(session: AsyncSession) -> list[Provider]:
-        return [crawl]
+        return list(providers)
 
     async def fake_get_by_type(session: AsyncSession, provider_type: str) -> Provider | None:
-        return crawl if provider_type == "crawl4ai" else None
+        return next((p for p in providers if p.type == provider_type), None)
 
     monkeypatch.setattr("app.api.extract.pick_extractors", fake_pick_extractors)
     monkeypatch.setattr("app.api.extract.extract_providers", fake_extract_providers)
     monkeypatch.setattr("app.api.extract.get_by_type", fake_get_by_type)
-    cooldown.reset()
 
     async def override_session() -> AsyncIterator[FakeSession]:
         yield fake_session
@@ -95,6 +110,27 @@ def client(monkeypatch: pytest.MonkeyPatch, fake_session: FakeSession) -> Iterat
 
     app.dependency_overrides[get_session] = override_session
     app.dependency_overrides[require_agent_token] = override_auth
+
+
+@pytest.fixture()
+def client(monkeypatch: pytest.MonkeyPatch, fake_session: FakeSession) -> Iterator[TestClient]:
+    _install_overrides(monkeypatch, fake_session, [make_crawl4ai()])
+    cooldown.reset()
+    try:
+        with TestClient(app) as test_client:
+            yield test_client
+    finally:
+        app.dependency_overrides.clear()
+        cooldown.reset()
+
+
+@pytest.fixture()
+def chain_client(
+    monkeypatch: pytest.MonkeyPatch, fake_session: FakeSession
+) -> Iterator[TestClient]:
+    """Plain fetch first, browser as the fallback."""
+    _install_overrides(monkeypatch, fake_session, [make_http(), make_crawl4ai()])
+    cooldown.reset()
     try:
         with TestClient(app) as test_client:
             yield test_client
@@ -182,6 +218,113 @@ def test_extract_rejects_non_http_urls(client: TestClient) -> None:
     response = client.post("/v1/extract", json={"urls": ["ftp://example.com"]})
 
     assert response.status_code == 422
+
+
+STATIC_HTML = (
+    "<html><head><title>Static page</title></head><body><article><h1>Заголовок</h1><p>"
+    + "Достаточно длинный текст статьи, чтобы пройти порог читаемости. " * 12
+    + "</p></article></body></html>"
+)
+JS_SHELL = "<html><body><div id='root'></div><script>render()</script></body></html>"
+
+
+def _crawl_ok(url: str) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "success": True,
+            "results": [{"url": url, "success": True, "markdown": f"# rendered {url}"}],
+        },
+    )
+
+
+def test_chain_uses_plain_fetch_and_skips_browser(chain_client: TestClient) -> None:
+    with respx.mock(base_url=CRAWL_URL, assert_all_called=False) as mock:
+        crawl_route = mock.post("/crawl").mock(return_value=_crawl_ok("https://example.com"))
+        mock.get("https://example.com/post").mock(
+            return_value=httpx.Response(
+                200, text=STATIC_HTML, headers={"content-type": "text/html"}
+            )
+        )
+        response = chain_client.post("/v1/extract", json={"urls": ["https://example.com/post"]})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["provider_used"] == "http"
+    assert body["pages"][0]["success"] is True
+    assert "Достаточно длинный текст" in body["pages"][0]["markdown"]
+    assert [attempt["provider"] for attempt in body["attempts"]] == ["http"]
+    assert crawl_route.call_count == 0
+
+
+def test_chain_falls_back_to_browser_for_js_page(chain_client: TestClient) -> None:
+    js_url = "https://example.com/spa"
+    with respx.mock(base_url=CRAWL_URL) as mock:
+        mock.post("/crawl").mock(return_value=_crawl_ok(js_url))
+        mock.get(js_url).mock(
+            return_value=httpx.Response(200, text=JS_SHELL, headers={"content-type": "text/html"})
+        )
+        response = chain_client.post("/v1/extract", json={"urls": [js_url]})
+
+    body = response.json()
+    assert body["provider_used"] == "crawl4ai"
+    assert body["pages"][0]["success"] is True
+    assert body["pages"][0]["markdown"] == f"# rendered {js_url}"
+    assert [(a["provider"], a["status"]) for a in body["attempts"]] == [
+        ("http", "error"),
+        ("crawl4ai", "ok"),
+    ]
+
+
+def test_chain_sends_only_failed_urls_to_browser(chain_client: TestClient) -> None:
+    static_url = "https://example.com/post"
+    js_url = "https://example.com/spa"
+    seen: list[list[str]] = []
+
+    def crawl_handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content)["urls"])
+        return _crawl_ok(js_url)
+
+    with respx.mock(base_url=CRAWL_URL) as mock:
+        mock.post("/crawl").mock(side_effect=crawl_handler)
+        mock.get(static_url).mock(
+            return_value=httpx.Response(
+                200, text=STATIC_HTML, headers={"content-type": "text/html"}
+            )
+        )
+        mock.get(js_url).mock(
+            return_value=httpx.Response(200, text=JS_SHELL, headers={"content-type": "text/html"})
+        )
+        response = chain_client.post("/v1/extract", json={"urls": [static_url, js_url]})
+
+    body = response.json()
+    by_url = {page["url"]: page for page in body["pages"]}
+    assert by_url[static_url]["success"] is True
+    assert by_url[js_url]["success"] is True
+    assert seen == [[js_url]]
+    assert [(a["provider"], a["status"]) for a in body["attempts"]] == [
+        ("http", "partial"),
+        ("crawl4ai", "ok"),
+    ]
+    assert body["provider_used"] == "http"
+
+
+def test_explicit_plain_fetch_without_fallback(chain_client: TestClient) -> None:
+    js_url = "https://example.com/spa"
+    with respx.mock(base_url=CRAWL_URL, assert_all_called=False) as mock:
+        crawl_route = mock.post("/crawl").mock(return_value=_crawl_ok(js_url))
+        mock.get(js_url).mock(
+            return_value=httpx.Response(200, text=JS_SHELL, headers={"content-type": "text/html"})
+        )
+        response = chain_client.post(
+            "/v1/extract",
+            json={"urls": [js_url], "provider": "http", "allow_fallback": False},
+        )
+
+    body = response.json()
+    assert body["provider_used"] == "http"
+    assert body["pages"][0]["success"] is False
+    assert crawl_route.call_count == 0
 
 
 def test_effective_timeout_scales_with_url_count() -> None:

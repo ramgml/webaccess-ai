@@ -76,6 +76,15 @@ async def pick_candidates(session: AsyncSession, category: str) -> list[Provider
     return order_candidates(eligible, usage)
 
 
+def order_extractors(providers: list[Provider], usage: dict[int, int]) -> list[Provider]:
+    """Cheapest first: a plain HTTP fetch outranks browser rendering.
+
+    weight decides, usage only breaks ties, so a cheap provider is not rotated
+    out of the chain just because it serves more requests than the browser.
+    """
+    return sorted(providers, key=lambda p: (-(p.weight or 1), usage.get(p.id, 0), p.id))
+
+
 async def extract_providers(session: AsyncSession) -> list[Provider]:
     """All enabled extract providers, ignoring cooldowns (used for diagnostics only)."""
     providers = (
@@ -111,4 +120,4 @@ async def pick_extractors(session: AsyncSession) -> list[Provider]:
         usage[provider.id] = await used_in_period(session, provider, now)
 
     eligible = [p for p in eligible if not is_exhausted(p, usage[p.id])]
-    return order_candidates(eligible, usage)
+    return order_extractors(eligible, usage)
