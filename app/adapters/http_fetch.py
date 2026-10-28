@@ -58,6 +58,8 @@ class HttpExtractor(BaseExtractor):
 
     type = "http"
     requires_api_key = False
+    # JS/anti-bot pages are expected misses, not a provider outage
+    page_errors_are_normal = True
 
     async def extract(self, urls: list[str], api_key: str) -> list[ExtractResult]:
         semaphore = asyncio.Semaphore(MAX_CONCURRENCY)

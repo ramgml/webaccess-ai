@@ -166,7 +166,11 @@ async def extract(
         served = sum(1 for page in pages if page.success)
 
         if served == 0:
-            cooldown.penalize(provider.id, "error")
+            # Only a provider-level outage earns a cooldown; a page that resisted
+            # a browserless fetch is a per-page miss and must not disable the
+            # provider for every other request.
+            if not extractor_cls.page_errors_are_normal or not pages:
+                cooldown.penalize(provider.id, "error")
             note(
                 provider,
                 "error",

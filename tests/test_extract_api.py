@@ -360,3 +360,32 @@ def test_extract_timeout_sets_cooldown_and_reports_retry_after(
     assert detail["message"] == "all extract providers are cooling down"
     assert detail["retry_after_s"] > 0
     assert int(second.headers["Retry-After"]) >= 1
+
+
+def test_js_page_does_not_put_plain_fetch_into_cooldown(chain_client: TestClient) -> None:
+    """A JS-only batch is a per-page miss, not a reason to send everyone to the browser."""
+    js_url = "https://example.com/spa"
+    with respx.mock(base_url=CRAWL_URL) as mock:
+        mock.post("/crawl").mock(return_value=_crawl_ok(js_url))
+        mock.get(js_url).mock(
+            return_value=httpx.Response(200, text=JS_SHELL, headers={"content-type": "text/html"})
+        )
+        first = chain_client.post("/v1/extract", json={"urls": [js_url]})
+
+    assert first.status_code == 200
+    assert not cooldown.is_cooling(4)  # http provider id
+
+    # the next request must still try the cheap provider first
+    with respx.mock(base_url=CRAWL_URL, assert_all_called=False) as mock:
+        crawl_route = mock.post("/crawl").mock(return_value=_crawl_ok(js_url))
+        mock.get("https://example.com/post").mock(
+            return_value=httpx.Response(
+                200, text=STATIC_HTML, headers={"content-type": "text/html"}
+            )
+        )
+        second = chain_client.post("/v1/extract", json={"urls": ["https://example.com/post"]})
+
+    body = second.json()
+    assert body["provider_used"] == "http"
+    assert body["attempts"] == [{"provider": "http", "status": "ok", "detail": None}]
+    assert crawl_route.call_count == 0

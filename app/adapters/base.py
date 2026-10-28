@@ -74,6 +74,9 @@ class BaseExtractor:
 
     type: str = ""
     requires_api_key: bool = False
+    # True when per-URL failures are a normal outcome (a plain fetch cannot read
+    # every page), so they must not put the whole provider into cooldown.
+    page_errors_are_normal: bool = False
 
     def __init__(self, http: httpx.AsyncClient, base_url: str | None = None) -> None:
         self.http = http
