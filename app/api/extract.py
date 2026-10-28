@@ -37,18 +37,20 @@ router = APIRouter()
 
 # Crawl4AI fetches pages in waves of MAX_CONCURRENCY (app/adapters/crawl4ai.py),
 # so wall-clock cost grows with the number of waves, not with a single page.
+# The first wave also pays for the browser launch, which is a fixed cost on a
+# cold container (measured >40s on prod, ~9-18s per warm page).
 PAGES_PER_WAVE = 3
 PAGE_BUDGET_S = 20.0
-MIN_TIMEOUT_S = 30.0
+COLD_START_S = 40.0
 MAX_TIMEOUT_S = 120.0
 
 
 def effective_timeout(timeout_s: float | None, url_count: int) -> float:
-    """Budget for the whole request: an explicit value wins, otherwise scale by waves."""
+    """Budget for the whole request: an explicit value wins, otherwise waves + cold start."""
     if timeout_s is not None:
         return timeout_s
     waves = math.ceil(url_count / PAGES_PER_WAVE)
-    return min(MAX_TIMEOUT_S, max(MIN_TIMEOUT_S, waves * PAGE_BUDGET_S))
+    return min(MAX_TIMEOUT_S, waves * PAGE_BUDGET_S + COLD_START_S)
 
 
 async def cooling_retry_after(session: AsyncSession) -> float | None:

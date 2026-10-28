@@ -185,12 +185,12 @@ def test_extract_rejects_non_http_urls(client: TestClient) -> None:
 
 
 def test_effective_timeout_scales_with_url_count() -> None:
-    # one wave keeps the historical 30s floor
-    assert effective_timeout(None, 1) == 30.0
-    assert effective_timeout(None, 3) == 30.0
-    # extra waves buy extra time instead of failing on the flat budget
-    assert effective_timeout(None, 5) == 40.0
-    assert effective_timeout(None, 10) == 80.0
+    # a single wave pays the fixed cold-start cost for the browser launch
+    assert effective_timeout(None, 1) == 60.0
+    assert effective_timeout(None, 3) == 60.0
+    # extra waves buy extra time instead of failing on one flat budget
+    assert effective_timeout(None, 5) == 80.0
+    assert effective_timeout(None, 10) == 120.0
     # an explicit value still wins, and the cap holds
     assert effective_timeout(5.0, 10) == 5.0
     assert effective_timeout(None, 999) == 120.0
