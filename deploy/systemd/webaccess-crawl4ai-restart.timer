@@ -1,0 +1,11 @@
+[Unit]
+Description=webaccess-ai: nightly Crawl4AI restart
+
+[Timer]
+OnCalendar=*-*-* 04:30:00
+RandomizedDelaySec=15m
+Persistent=true
+Unit=webaccess-crawl4ai-restart.service
+
+[Install]
+WantedBy=timers.target

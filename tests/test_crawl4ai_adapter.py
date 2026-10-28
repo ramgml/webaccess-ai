@@ -35,7 +35,7 @@ def _handler(request: httpx.Request) -> httpx.Response:
 
 async def test_extract_success() -> None:
     with respx.mock(base_url=BASE_URL) as mock:
-        mock.post("/crawl").mock(side_effect=_handler)
+        route = mock.post("/crawl").mock(side_effect=_handler)
         async with httpx.AsyncClient() as http:
             results = await Crawl4AIExtractor(http, base_url=BASE_URL).extract(
                 ["https://ok.example"], api_key=""
@@ -45,6 +45,10 @@ async def test_extract_success() -> None:
     assert results[0].success is True
     assert "content of https://ok.example" in results[0].markdown
     assert results[0].title == "Example"
+    # the server must give up on a hung page on its own: our timeout only
+    # abandons the HTTP call, while the render keeps burning CPU
+    sent = json.loads(route.calls[0].request.content)
+    assert sent["crawler_config"]["params"]["page_timeout"] == 30_000
 
 
 async def test_extract_partial_failure_keeps_order() -> None:

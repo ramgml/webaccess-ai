@@ -97,6 +97,24 @@ docker compose run --rm gateway uv run --no-dev alembic upgrade head
 и published-порты не работают). Сгенерировать: `openssl rand -hex 24`, вписать в `.env`.
 Для запуска gateway вне docker добавьте тот же токен как `CRAWL4AI_TOKEN`.
 
+Браузер живёт между запросами (холодный старт ~40 с, прогретый ~7 с), но сам не
+убирает страницы, которые не догрузились: клиентский таймаут отменяет только наш
+HTTP-вызов. Поэтому `page_timeout=30s` уходит в каждом запросе (сервер сам
+закрывает зависшую страницу), а на хосте включены два таймера:
+
+```bash
+# раз в сутки перезапуск (страховка от накопленных процессов и утечек)
+sudo cp deploy/systemd/webaccess-crawl4ai-*.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now webaccess-crawl4ai-restart.timer webaccess-crawl4ai-warmup.timer
+```
+
+`webaccess-crawl4ai-warmup.timer` раз в 10 минут дёргает `scripts/crawl4ai_warmup.sh`
+(рендер одной лёгкой страницы), чтобы первый JS/антибот-запрос не платил за
+холодный старт. Прогрев стоит ~0,4 ГБ RSS и ~1,5% CPU, включать его имеет смысл
+только если браузерные страницы идут потоком.
+
+
 ## Команды качества (перед каждым коммитом)
 
 ```bash

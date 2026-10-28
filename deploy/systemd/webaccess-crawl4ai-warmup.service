@@ -1,0 +1,10 @@
+[Unit]
+Description=webaccess-ai: warm up the Crawl4AI browser
+Documentation=https://github.com/ramgml/webaccess-ai
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/srv/webaccess-ai/scripts/crawl4ai_warmup.sh
+TimeoutStartSec=120

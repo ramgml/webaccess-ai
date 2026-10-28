@@ -15,9 +15,13 @@ from app.config import settings
 
 MAX_CONCURRENCY = 3
 
+# page_timeout is the server-side deadline: without it a hung page keeps
+# rendering after we stop waiting, burning CPU until the container restarts.
+PAGE_TIMEOUT_MS = 30_000
+
 _CRAWLER_CONFIG = {
     "type": "CrawlerRunConfig",
-    "params": {"stream": False, "cache_mode": "bypass"},
+    "params": {"stream": False, "cache_mode": "bypass", "page_timeout": PAGE_TIMEOUT_MS},
 }
 _BROWSER_CONFIG = {"type": "BrowserConfig", "params": {"headless": True}}
 

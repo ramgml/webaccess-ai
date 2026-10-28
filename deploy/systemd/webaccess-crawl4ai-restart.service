@@ -1,0 +1,11 @@
+[Unit]
+Description=webaccess-ai: restart Crawl4AI (drop leaked browser pages)
+Documentation=https://github.com/ramgml/webaccess-ai
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/webaccess-ai
+ExecStart=/usr/bin/docker compose restart crawl4ai
+TimeoutStartSec=180
