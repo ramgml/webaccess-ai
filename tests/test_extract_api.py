@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth import require_agent_token
+from app.api.extract import effective_timeout
 from app.config import settings
 from app.db.models import AgentToken, Provider
 from app.db.session import get_session
@@ -72,12 +73,17 @@ def client(monkeypatch: pytest.MonkeyPatch, fake_session: FakeSession) -> Iterat
     crawl = make_crawl4ai()
 
     async def fake_pick_extractors(session: AsyncSession) -> list[Provider]:
+        # mirror the real selector, which skips providers on cooldown
+        return [] if cooldown.is_cooling(crawl.id) else [crawl]
+
+    async def fake_extract_providers(session: AsyncSession) -> list[Provider]:
         return [crawl]
 
     async def fake_get_by_type(session: AsyncSession, provider_type: str) -> Provider | None:
         return crawl if provider_type == "crawl4ai" else None
 
     monkeypatch.setattr("app.api.extract.pick_extractors", fake_pick_extractors)
+    monkeypatch.setattr("app.api.extract.extract_providers", fake_extract_providers)
     monkeypatch.setattr("app.api.extract.get_by_type", fake_get_by_type)
     cooldown.reset()
 
@@ -176,3 +182,38 @@ def test_extract_rejects_non_http_urls(client: TestClient) -> None:
     response = client.post("/v1/extract", json={"urls": ["ftp://example.com"]})
 
     assert response.status_code == 422
+
+
+def test_effective_timeout_scales_with_url_count() -> None:
+    # one wave keeps the historical 30s floor
+    assert effective_timeout(None, 1) == 30.0
+    assert effective_timeout(None, 3) == 30.0
+    # extra waves buy extra time instead of failing on the flat budget
+    assert effective_timeout(None, 5) == 40.0
+    assert effective_timeout(None, 10) == 80.0
+    # an explicit value still wins, and the cap holds
+    assert effective_timeout(5.0, 10) == 5.0
+    assert effective_timeout(None, 999) == 120.0
+
+
+def test_extract_timeout_sets_cooldown_and_reports_retry_after(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def boom(self: object, urls: list[str], api_key: str) -> list[object]:
+        raise TimeoutError
+
+    monkeypatch.setattr("app.adapters.crawl4ai.Crawl4AIExtractor.extract", boom)
+
+    first = client.post("/v1/extract", json={"urls": ["https://example.com"]})
+    assert first.status_code == 503
+    detail = first.json()["detail"]
+    assert detail["message"] == "all extract providers failed"
+    assert detail["attempts"][0]["status"] == "timeout"
+    assert cooldown.is_cooling(3)
+
+    second = client.post("/v1/extract", json={"urls": ["https://example.com"]})
+    assert second.status_code == 503
+    detail = second.json()["detail"]
+    assert detail["message"] == "all extract providers are cooling down"
+    assert detail["retry_after_s"] > 0
+    assert int(second.headers["Retry-After"]) >= 1

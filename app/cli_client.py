@@ -31,7 +31,7 @@ def _client(args: argparse.Namespace) -> httpx.Client:
     return httpx.Client(
         base_url=base_url,
         headers={"X-Search-Token": token},
-        timeout=httpx.Timeout(120.0, connect=10.0),
+        timeout=httpx.Timeout(180.0, connect=10.0),
     )
 
 

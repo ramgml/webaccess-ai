@@ -45,7 +45,8 @@ class ExtractRequestModel(BaseModel):
     urls: list[str] = Field(min_length=1, max_length=10)
     provider: str | list[str] | None = None
     allow_fallback: bool = True
-    timeout_s: float = Field(default=30.0, ge=2.0, le=120.0)
+    # None means "derive from the number of urls" (see app.api.extract.effective_timeout)
+    timeout_s: float | None = Field(default=None, ge=2.0, le=120.0)
 
     @field_validator("urls")
     @classmethod

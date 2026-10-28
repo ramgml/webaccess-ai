@@ -80,7 +80,7 @@ curl -s "$WAI_URL/v1/search" \
 
 curl -s "$WAI_URL/v1/extract" \
   -H "X-Search-Token: $WAI_TOKEN" -H "Content-Type: application/json" \
-  -d '{"urls": ["https://example.com"], "timeout_s": 60}'
+  -d '{"urls": ["https://example.com"]}'
 
 curl -s "$WAI_URL/v1/stats" -H "X-Search-Token: $WAI_TOKEN"
 ```
@@ -93,6 +93,10 @@ curl -s "$WAI_URL/v1/stats" -H "X-Search-Token: $WAI_TOKEN"
   Картинки/видео/наука идут через SearXNG (платные их не умеют).
 - Статусы попыток: `ok`, `empty`, `timeout`, `rate_limited`, `exhausted` (квота
   провайдера, ключ исключён до сброса), `blocked` (геоблок/Cloudflare, ключ жив).
-- Тяжёлые страницы: extract может занять 20–30 с — передавай `"timeout_s": 60`.
+- Тяжёлые страницы: extract может занять 20–30 с. Бюджет времени по умолчанию
+  растёт с числом URL (30 с на первую волну из 3 страниц, +20 с на каждую
+  следующую, потолок 120 с); `timeout_s` задавай, только если нужно жёстче.
+- Если все extract-провайдеры в кулдауне после сбоя, ответ 503 с
+  `retry_after_s` и заголовком `Retry-After` — подожди и повтори, а не меняй URL.
 - Не более 10 URL за один `/v1/extract`; большой markdown обрезай перед подачей в LLM.
 - Если поиск вернул 0 результатов — попробуй другую категорию или `--provider serper`.

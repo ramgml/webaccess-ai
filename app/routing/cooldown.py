@@ -1,6 +1,7 @@
 """In-memory provider cooldowns (single-process; move to DB/redis when scaling out)."""
 
 import time
+from collections.abc import Iterable
 
 BASE_RATE_LIMIT_TTL = 60.0
 MAX_RATE_LIMIT_TTL = 900.0
@@ -38,6 +39,17 @@ def penalize(provider_id: int, status: str) -> None:
 def clear(provider_id: int) -> None:
     _cooldowns.pop(provider_id, None)
     _fail_streaks.pop(provider_id, None)
+
+
+def retry_after(provider_ids: Iterable[int]) -> float | None:
+    """Seconds until the soonest of `provider_ids` leaves cooldown (None if all free)."""
+    now = time.monotonic()
+    waits = [
+        until - now
+        for provider_id in set(provider_ids)
+        if (until := _cooldowns.get(provider_id)) is not None and until > now
+    ]
+    return round(min(waits), 1) if waits else None
 
 
 def reset() -> None:

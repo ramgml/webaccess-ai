@@ -62,8 +62,11 @@ POST /v1/search  (header X-Search-Token)
 → { provider_used, attempts[], results[{title,url,snippet,content?,score}], took_ms }
 
 POST /v1/extract  (header X-Search-Token)
-  { urls[], provider?, allow_fallback?=true, timeout_s?=30 }
+  { urls[], provider?, allow_fallback?=true, timeout_s?=auto: 30s + 20s за каждую
+    волну из 3 URL, максимум 120 }
 → { provider_used, attempts[], pages[{url,markdown,title?,success,error?}], took_ms }
+  503 "all extract providers are cooling down" + retry_after_s + заголовок
+  Retry-After, если все провайдеры в паузе после сбоя (а не отсутствуют)
 
 GET /v1/stats — остатки квот, доли провайдеров, ошибки. GET /healthz.
 ```

@@ -76,6 +76,16 @@ async def pick_candidates(session: AsyncSession, category: str) -> list[Provider
     return order_candidates(eligible, usage)
 
 
+async def extract_providers(session: AsyncSession) -> list[Provider]:
+    """All enabled extract providers, ignoring cooldowns (used for diagnostics only)."""
+    providers = (
+        await session.scalars(
+            select(Provider).where(Provider.enabled.is_(True), Provider.capability == "extract")
+        )
+    ).all()
+    return list(providers)
+
+
 async def pick_extractors(session: AsyncSession) -> list[Provider]:
     """Eligible extract providers in attempt order (same quota logic as search)."""
     now = datetime.now(UTC)

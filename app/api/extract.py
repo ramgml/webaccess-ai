@@ -5,6 +5,7 @@ quota-aware ordering; SearXNG-like last resort is Crawl4AI (unlimited).
 """
 
 import asyncio
+import math
 import time
 from datetime import UTC, datetime
 from typing import Annotated
@@ -29,10 +30,30 @@ from app.db.usage import record_attempt
 from app.routing import cooldown
 from app.routing.keys import get_active_key, mark_exhausted
 from app.routing.quotas import next_reset
-from app.routing.selector import get_by_type, pick_extractors
+from app.routing.selector import extract_providers, get_by_type, pick_extractors
 from app.security import decrypt_secret
 
 router = APIRouter()
+
+# Crawl4AI fetches pages in waves of MAX_CONCURRENCY (app/adapters/crawl4ai.py),
+# so wall-clock cost grows with the number of waves, not with a single page.
+PAGES_PER_WAVE = 3
+PAGE_BUDGET_S = 20.0
+MIN_TIMEOUT_S = 30.0
+MAX_TIMEOUT_S = 120.0
+
+
+def effective_timeout(timeout_s: float | None, url_count: int) -> float:
+    """Budget for the whole request: an explicit value wins, otherwise scale by waves."""
+    if timeout_s is not None:
+        return timeout_s
+    waves = math.ceil(url_count / PAGES_PER_WAVE)
+    return min(MAX_TIMEOUT_S, max(MIN_TIMEOUT_S, waves * PAGE_BUDGET_S))
+
+
+async def cooling_retry_after(session: AsyncSession) -> float | None:
+    """Seconds until some extract provider leaves cooldown, if all of them are cooling."""
+    return cooldown.retry_after(provider.id for provider in await extract_providers(session))
 
 
 @router.post("/v1/extract", response_model=ExtractResponse)
@@ -44,6 +65,7 @@ async def extract(
 ) -> ExtractResponse:
     started = time.perf_counter()
     http: httpx.AsyncClient = request.app.state.http
+    timeout_s = effective_timeout(payload.timeout_s, len(payload.urls))
     attempts: list[AttemptModel] = []
     tried: set[int] = set()
     last_payload: tuple[Provider, list[ExtractedPage]] | None = None
@@ -98,7 +120,7 @@ async def extract(
         extractor = extractor_cls(http, base_url=provider.base_url)
         attempt_started = time.perf_counter()
         try:
-            async with asyncio.timeout(payload.timeout_s):
+            async with asyncio.timeout(timeout_s):
                 results = await extractor.extract(payload.urls, api_key=api_key)
         except TimeoutError:
             latency_ms = int((time.perf_counter() - attempt_started) * 1000)
@@ -167,6 +189,18 @@ async def extract(
 
     ordered = explicit if explicit else await pick_extractors(session)
     if not ordered:
+        # Distinguish "nothing configured" from "everything is cooling down after
+        # a failure": the caller can retry the second case instead of giving up.
+        retry_after_s = await cooling_retry_after(session)
+        if retry_after_s is not None:
+            raise HTTPException(
+                status_code=503,
+                headers={"Retry-After": str(math.ceil(retry_after_s))},
+                detail={
+                    "message": "all extract providers are cooling down",
+                    "retry_after_s": retry_after_s,
+                },
+            )
         raise HTTPException(status_code=503, detail="no extract providers available")
 
     outcome: tuple[Provider, list[ExtractedPage]] | None = None
