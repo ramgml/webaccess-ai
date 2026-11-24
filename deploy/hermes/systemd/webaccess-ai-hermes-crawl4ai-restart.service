@@ -1,0 +1,11 @@
+[Unit]
+Description=webaccess-ai (hermes): restart Crawl4AI (drop leaked browser pages)
+Documentation=https://github.com/ramgml/webaccess-ai
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+Environment=WAI_ROOT=/srv/webaccess-ai
+ExecStart=/srv/webaccess-ai/deploy/hermes/scripts/crawl4ai_restart_target.sh
+TimeoutStartSec=180

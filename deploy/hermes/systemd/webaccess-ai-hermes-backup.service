@@ -1,0 +1,15 @@
+[Unit]
+Description=webaccess-ai (hermes): verified PostgreSQL backup
+Documentation=https://github.com/ramgml/webaccess-ai
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+Environment=WAI_ROOT=/srv/webaccess-ai
+Environment=WAI_BACKUP_DIR=/var/backups/webaccess-ai-hermes
+ExecStart=/srv/webaccess-ai/deploy/hermes/scripts/backup_postgres_target.sh
+TimeoutStartSec=900
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

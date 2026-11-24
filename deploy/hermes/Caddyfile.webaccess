@@ -1,0 +1,23 @@
+# Production site for webaccess-ai on hermes-orenda.
+#
+# This file is an append-only snippet for the system Caddy v2.11.4 file at
+# /etc/caddy/Caddyfile. It intentionally contains no global options and no
+# Orenda/Hermes routes: never replace the whole system Caddyfile with it.
+#
+# The managed markers are required by deploy/hermes/caddy_site.sh: they let an
+# operator remove only this site from a Caddyfile that changed outside the
+# migration. Do not rename or duplicate them.
+#
+# The gateway listens on loopback only:
+#   127.0.0.1:8000
+#
+# Activation and rollback procedures (including both ACME scenarios) live in
+# docs/migrations/2026-11-24-hermes-orenda.md. Validate before reloading:
+#   caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+
+# >>> webaccess-ai managed site >>>
+search-ai-1859.duckdns.org {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8000
+}
+# <<< webaccess-ai managed site <<<

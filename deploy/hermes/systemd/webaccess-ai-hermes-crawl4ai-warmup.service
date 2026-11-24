@@ -1,0 +1,11 @@
+[Unit]
+Description=webaccess-ai (hermes): warm up the Crawl4AI browser
+Documentation=https://github.com/ramgml/webaccess-ai
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+Environment=WAI_ROOT=/srv/webaccess-ai
+ExecStart=/srv/webaccess-ai/deploy/hermes/scripts/crawl4ai_warmup_target.sh
+TimeoutStartSec=150
