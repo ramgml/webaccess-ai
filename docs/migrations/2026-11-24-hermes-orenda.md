@@ -773,13 +773,10 @@ deploy/hermes/caddy_site.sh check-production
 sha256sum -c "$TARGET_STATE/state.sha256"
 test "$(cat "$TARGET_STATE/state.kind")" = activated
 timeout 180 deploy/hermes/wait_target_health.sh || {
-  echo "STOP: TLS/health timeout; managed block removed, gateway stopped, DNS/data untouched";
+  echo "STOP: TLS/health timeout; DNS still points at the source, do not switch it";
   TLS_FAILURE=1 deploy/hermes/caddy_site.sh rollback;
-  COMPOSE=(docker compose --project-directory /srv/webaccess-ai \
-    --project-name webaccess-ai-hermes \
-    -f /srv/webaccess-ai/docker-compose.yml \
-    -f /srv/webaccess-ai/deploy/hermes/docker-compose.hermes.yml)
-  "${COMPOSE[@]}" --profile hermes --profile production stop gateway
+  deploy/hermes/recover_issuance_failure.sh stop;
+  echo "next: shared issuance-failure recovery in 4.6 (mode source)";
   exit 1;
 }
 echo "target TLS and gateway are green before DNS switch"
@@ -825,29 +822,52 @@ test "$(cat /root/webaccess-migration/state.kind)" = activated
 timeout 180 deploy/hermes/wait_target_health.sh || {
   echo "STOP: certificate/health timeout; removing managed block and stopping the gateway";
   TLS_FAILURE=1 deploy/hermes/caddy_site.sh rollback;
-  COMPOSE=(docker compose --project-directory /srv/webaccess-ai \
-    --project-name webaccess-ai-hermes \
-    -f /srv/webaccess-ai/docker-compose.yml \
-    -f /srv/webaccess-ai/deploy/hermes/docker-compose.hermes.yml)
-  "${COMPOSE[@]}" --profile hermes --profile production stop gateway
-  "${COMPOSE[@]}" --profile hermes --profile preflight stop gateway-preflight
+  deploy/hermes/recover_issuance_failure.sh stop;
   exit 1;
 }
 ```
 
 `TLS_FAILURE=1 rollback` записывает `state.tls_failed`. **Не вызывайте
 `maintenance` после issuance failure**: он снова добавит HTTPS hostname и
-запустит ACME. Managed block остаётся удалённым, target gateway остановлен.
-Дальше fail-closed recovery:
+запустит ACME. Managed block остаётся удалённым, target gateway остановлен,
+поэтому вместо 503 клиенты получают отказ соединения — для этого состояния это
+ожидаемо.
 
-1. Владелец возвращает A-запись на source; дождитесь resolver'ов из раздела
-   «Проверка DNS» с учётом TTL.
-2. Source не запускайте, пока по 6.1 не решено, что делать с target-записями.
-3. Если target успел записать данные — выполните reverse restore 6.2–6.3,
-   пропустив maintenance-шаг 6.2 (target gateway уже остановлен), затем 6.4
-   без target vhost. Если записей не было — истощение target DB фиксируется в
-   migration record, source запускается по 6.6 только с явным
-   `RPO_MODE=smoke-only`.
+#### Recovery после issuance failure (общий для A и B)
+
+Порядок зависит только от того, куда указывает DNS, и не содержит ни одного
+DNS switch до восстановления данных. `recover_issuance_failure.sh` проверяет
+инварианты (`state.tls_failed`, managed block удалён, gateway остановлен) и
+fail-closed артефакты в трёх точках:
+
+| Когда | Команда | Что проверяет |
+|---|---|---|
+| сразу после failure | `recover_issuance_failure.sh stop` | marker, отсутствие managed block, gateway остановлен (handler уже вызвал) |
+| после dump | `recover_issuance_failure.sh target` | то же + `rollback.dump`/`target-pre-rollback.snapshot` и sidecar-хэши |
+| после DNS switch / при DNS на source | `recover_issuance_failure.sh source` | то же + входы или явный `RPO_MODE=smoke-only` |
+
+**DNS на target (сценарий B, default).** Target-записи есть, поэтому до любого
+переключения:
+
+1. 6.2 **без** maintenance и без 503-проверки: freeze → snapshot → dump. Target
+   уже не принимает трафик (hostname удалён, gateway остановлен), а 6.3 исходит
+   из DNS на target.
+2. `recover_issuance_failure.sh target` — проверка dump/snapshot и хэшей **до**
+   начала restore.
+3. 6.3 reverse restore в `webaccess_rollback`, сравнение с target snapshot,
+   swap БД. Source не запускается.
+4. Source readiness: `pg_isready`, `alembic_version`, healthz 200 по source IP.
+5. **Только теперь** владелец возвращает A-запись на source, затем 6.4.
+
+**DNS уже на source (сценарий A, или switch не выполнялся).** DNS switch не
+выполняется вообще. Default RPO=0 сохраняется: 6.2 без maintenance → 6.3
+reverse restore → source readiness → 6.4. После восстановления выполните
+`recover_issuance_failure.sh source`, чтобы зафиксировать состояние.
+
+**RPO=smoke-only.** Пропуск reverse restore и отбрасывание target DB допустимы
+только с письменным owner approval и записью RPO в migration record; тогда
+`RPO_MODE=smoke-only recover_issuance_failure.sh target|source` разрешает
+отсутствие dump-артефактов. Provider quota всё равно считается потраченной.
 
 #### Проверка DNS
 
@@ -965,7 +985,8 @@ switch.
 
 Сначала переведите managed block в maintenance: stale-клиенты ещё могут прийти
 на target. Только после этого останавливайте writers — так ingress не пишет в
-БД в момент freeze.
+БД в момент freeze. В ветке issuance failure maintenance невозможен (hostname
+уже удалён): gateway остановлен по 4.6, и 6.2 сразу переходит к freeze.
 
 ```bash
 # host: hermes-orenda
@@ -973,25 +994,29 @@ set -euo pipefail
 cd /srv/webaccess-ai
 test -s /root/webaccess-migration/Caddyfile.production
 test -s /root/webaccess-migration/state.tls
-test ! -e /root/webaccess-migration/state.tls_failed || {
-  echo "STOP: TLS/issuance failure recorded; keep the managed block removed and recover DNS/data per 4.6";
-  exit 1;
-}
-deploy/hermes/caddy_site.sh check-production
-deploy/hermes/caddy_site.sh maintenance
-test "$(cat /root/webaccess-migration/state.kind)" = maintenance
-status="$(curl -sS -o /dev/null -w '%{http_code}' \
-  --resolve search-ai-1859.duckdns.org:443:185.250.181.70 \
-  https://search-ai-1859.duckdns.org/healthz)"
-test "$status" = 503 || { echo "STOP: maintenance healthz is $status, expected 503"; exit 1; }
+if [[ -e /root/webaccess-migration/state.tls_failed ]]; then
+  # Issuance failure: maintenance would re-add the hostname and restart ACME.
+  # The gateway is already stopped and the managed block removed.
+  deploy/hermes/recover_issuance_failure.sh stop
+  echo "issuance failure: maintenance and the 503 probe are skipped; continue with freeze/snapshot/dump"
+else
+  deploy/hermes/caddy_site.sh check-production
+  deploy/hermes/caddy_site.sh maintenance
+  test "$(cat /root/webaccess-migration/state.kind)" = maintenance
+  status="$(curl -sS -o /dev/null -w '%{http_code}' \
+    --resolve search-ai-1859.duckdns.org:443:185.250.181.70 \
+    https://search-ai-1859.duckdns.org/healthz)"
+  test "$status" = 503 || { echo "STOP: maintenance healthz is $status, expected 503"; exit 1; }
+fi
 ```
 
 `maintenance` разрешён только когда production block уже обслуживался
-(сертификат получен) или задан custom TLS. После issuance failure вызывать его
-нельзя: `state.tls_failed` блокирует добавление hostname. Если maintenance
-построить нельзя, не кладите старый baseline поверх чужого файла: снимите diff и
-удалите только managed block через `deploy/hermes/caddy_site.sh rollback`, затем
-повторите `maintenance` после устранения причины.
+(сертификат получен) или задан custom TLS. После issuance failure он не
+вызывается вообще: ветка выше сразу переходит к freeze. Если maintenance
+построить нельзя по другой причине, не кладите старый baseline поверх чужого
+файла: снимите diff и удалите только managed block через
+`deploy/hermes/caddy_site.sh rollback`, затем повторите `maintenance` после
+устранения причины.
 
 ```bash
 # host: hermes-orenda
@@ -1059,7 +1084,20 @@ chmod 0600 "$ROLLBACK_DUMP.sha256"
 
 DNS остаётся на target до конца этого раздела. Source не принимает внешний
 трафик, поэтому restore в отдельную `webaccess_rollback` безопасен и не
-конкурирует с клиентами.
+конкурирует с клиентами. При issuance failure ветка 6.2 пропустила maintenance:
+target отвечает отказом соединения, hostname удалён, gateway остановлен, а DNS
+всё ещё на target — reverse restore выполняется до DNS switch.
+
+Если 6.2 шёл по issuance-failure ветке, проверьте входы до начала restore:
+
+```bash
+# host: hermes-orenda
+set -euo pipefail
+cd /srv/webaccess-ai
+if [[ -e /root/webaccess-migration/state.tls_failed ]]; then
+  deploy/hermes/recover_issuance_failure.sh target
+fi
+```
 
 Сначала проверьте входные файлы **локально на operator workstation** (rehearsal
 и реальное окно используют одни и те же проверки):
@@ -1201,12 +1239,19 @@ curl -fsS --resolve search-ai-1859.duckdns.org:443:185.221.23.231 \
 ```
 
 Source обслуживает production снова, DNS ещё на target. Если проверка не
-прошла — не переключайте DNS: target остаётся в maintenance, разберите source.
+прошла — не переключайте DNS: target остаётся в maintenance (при issuance
+failure — с удалённым hostname и остановленным gateway), разберите source.
+DNS возвращается только после зелёного source либо по явному `RPO=smoke-only`
+approval. Если DNS уже на source (сценарий A или switch не выполнялся), switch
+не выполняется: сразу переходите к 6.4.
 
 ### 6.4 DNS switch и удаление target vhost
 
-Владелец DNS переключает A-запись на source. До схождения кэшей target
-остаётся в maintenance 503:
+Владелец DNS переключает A-запись на source — только после зелёного source из
+6.3. Если DNS уже указывает на source (сценарий A issuance failure или switch
+не выполнялся), переключение пропускается: сразу переходите к проверке ниже.
+До схождения кэшей target (в обычном rollback) остаётся в maintenance 503; при
+issuance failure hostname уже удалён, gateway остановлен.
 
 ```bash
 # host: operator workstation
@@ -1216,13 +1261,17 @@ done
 deploy/hermes/check_dns_source.sh
 ```
 
-После истечения TTL и успешного `check_dns_source.sh` уберите target vhost и
-остановите target:
+После истечения TTL и успешного `check_dns_source.sh` подтвердите recovery
+(при issuance failure) и уберите target vhost. Если owner утвердил
+`RPO=smoke-only`, передайте `RPO_MODE=smoke-only` в вызов ниже:
 
 ```bash
 # host: hermes-orenda
 set -euo pipefail
 cd /srv/webaccess-ai
+if [[ -e /root/webaccess-migration/state.tls_failed ]]; then
+  deploy/hermes/recover_issuance_failure.sh source
+fi
 deploy/hermes/caddy_site.sh rollback
 systemctl is-active caddy
 COMPOSE=(docker compose --project-directory /srv/webaccess-ai \
@@ -1250,16 +1299,42 @@ roll-forward, пока не зафиксированы RPO и сохраняем
 ```bash
 # host: code-factory
 set -euo pipefail
-cd /srv/webaccess-ai
-if docker compose ps --status running --services | grep -Eq '^(gateway|crawl4ai)$'; then
-  echo "STOP: source writer is running; stop gateway/crawl4ai and restore source 503 first"
+SOURCE_COMPOSE=(docker compose --project-directory /srv/webaccess-ai \
+  -f /srv/webaccess-ai/docker-compose.yml)
+# Never pipe Compose into grep: capture the output, check the exit code, then
+# inspect the captured text.
+if ! running="$("${SOURCE_COMPOSE[@]}" ps --status running --services)"; then
+  echo "STOP: docker compose ps failed; refusing to assume the source is closed"
   exit 1
 fi
+for service in gateway crawl4ai; do
+  if printf '%s\n' "$running" | grep -Fxq "$service"; then
+    echo "STOP: source writer is running: $service; stop it and restore source 503 first"
+    exit 1
+  fi
+done
 for timer in webaccess-crawl4ai-warmup.timer webaccess-crawl4ai-restart.timer; do
-  systemctl is-active --quiet "$timer" && { echo "STOP: $timer active"; exit 1; }
+  rc=0
+  state="$(systemctl is-active "$timer" 2>/dev/null)" || rc=$?
+  if [[ "$rc" == 0 ]]; then
+    echo "STOP: $timer is active ($state)"
+    exit 1
+  fi
+  if [[ "$rc" != 3 ]]; then
+    echo "STOP: cannot determine $timer state (rc=$rc, output='$state'); refusing to assume it is inactive"
+    exit 1
+  fi
+  if [[ "$state" != inactive ]]; then
+    echo "STOP: $timer state is '$state', expected inactive"
+    exit 1
+  fi
 done
 echo "source gateway/writers stopped and timers inactive"
 ```
+
+Ошибка `docker compose ps` и любой статус таймера, кроме точного `inactive`
+(rc=3), блокируют roll-forward: `failed`, `activating`, `unknown` и ошибка
+systemd не считаются остановленным состоянием.
 
 Source ingress обязан оставаться закрытым (503 из 4.1.1):
 
@@ -1312,14 +1387,18 @@ deploy/hermes/caddy_site.sh check-production
 sha256sum -c /root/webaccess-migration/state.sha256
 test "$(cat /root/webaccess-migration/state.kind)" = activated
 timeout 180 deploy/hermes/wait_target_health.sh || {
-  echo "STOP: TLS/health failed; returning target to maintenance 503 and stopping gateway";
-  deploy/hermes/caddy_site.sh rollback
-  "${COMPOSE[@]}" --profile hermes --profile production stop gateway
-  deploy/hermes/caddy_site.sh maintenance
-  echo "if source is running, stop it and restore source 503 per 6.5.1 before retrying";
+  echo "STOP: TLS/health failed; returning target to a safe stopped state";
+  deploy/hermes/rollforward_failure.sh;
   exit 1;
 }
 ```
+
+Handler запускается в новом shell и не наследует `COMPOSE` из 6.5.2:
+`rollforward_failure.sh` сам собирает полный Compose invocation, сначала
+переводит Caddy в `maintenance` (или в `rollback` при `state.tls_failed`), затем
+останавливает gateway/gateway-preflight и возвращает non-zero, если безопасное
+состояние не достигнуто. Поэтому `set -u` больше не может прервать handler до
+остановки gateway.
 
 Сертификат к этому моменту уже был выпущен (site был activated до 6.2),
 поэтому возврат в `maintenance` не запускает новый ACME. Если health упал во

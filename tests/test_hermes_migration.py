@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -18,11 +19,14 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / "deploy" / "hermes"
+RUNBOOK = ROOT / "docs" / "migrations" / "2026-11-24-hermes-orenda.md"
 DNS_SCRIPT = DEPLOY / "check_dns_source.sh"
 CADDY_SCRIPT = DEPLOY / "caddy_site.sh"
 WAIT_SCRIPT = DEPLOY / "wait_target_health.sh"
 SWAP_SCRIPT = DEPLOY / "swap_source_db.sh"
 COMPARE_SCRIPT = DEPLOY / "compare_preflight_snapshot.sh"
+RECOVER_SCRIPT = DEPLOY / "recover_issuance_failure.sh"
+ROLLFORWARD_FAILURE_SCRIPT = DEPLOY / "rollforward_failure.sh"
 ENV_SCRIPT = DEPLOY / "check_target_env.py"
 GUARD_SCRIPT = DEPLOY / "preflight_guard.py"
 
@@ -1175,6 +1179,8 @@ def test_runbook_commands_and_state_order_match_scripts() -> None:
         "swap_source_db.sh",
         "/root/webaccess-rollback/snapshot.sql",
         "compare_preflight_snapshot.sh",
+        "recover_issuance_failure.sh",
+        "rollforward_failure.sh",
         "Caddyfile.production",
         "state.tls",
         "check-production",
@@ -1206,3 +1212,474 @@ def test_runbook_commands_and_state_order_match_scripts() -> None:
     # Reverse restore is still the default before a DNS switch.
     assert "### 6.6 Rollback до DNS switch" in text
     assert "RPO=smoke-only" in text
+
+
+# --- Runbook rehearsals -------------------------------------------------------
+
+
+def runbook_section(start: str, end: str) -> str:
+    text = RUNBOOK.read_text(encoding="utf-8")
+    return text[text.index(start) : text.index(end)]
+
+
+def runbook_bash_blocks(section: str) -> list[str]:
+    return re.findall(r"```bash\n(.*?)```", section, re.S)
+
+
+def runbook_block(section: str, *, host: str) -> str:
+    for block in runbook_bash_blocks(section):
+        if block.startswith(f"# host: {host}\n"):
+            return block
+    raise AssertionError(f"no bash block for host {host}")
+
+
+def run_runbook_block(block: str, *, env: dict[str, str], cwd: Path):
+    return subprocess.run(
+        ["bash", "-c", block],
+        text=True,
+        capture_output=True,
+        cwd=cwd,
+        env=env,
+    )
+
+
+def writer_check_env(
+    tmp_path: Path,
+    *,
+    ps_rc: int = 0,
+    ps_output: str = "",
+    timer_states: dict[str, tuple[int, str]] | None = None,
+) -> dict[str, str]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    make_executable(
+        bin_dir / "docker",
+        '#!/bin/sh\nprintf \'%s\\n\' "$STUB_PS_OUTPUT"\nexit "$STUB_PS_RC"\n',
+    )
+    timer_dir = tmp_path / "timers"
+    timer_dir.mkdir()
+    for timer, (rc, state) in (timer_states or {}).items():
+        (timer_dir / timer).write_text(f"{rc} {state}\n", encoding="utf-8")
+    make_executable(
+        bin_dir / "systemctl",
+        f'''#!/bin/sh
+timer="$2"
+[ -f "{timer_dir}/$timer" ] || {{ echo unknown; exit 4; }}
+line="$(cat "{timer_dir}/$timer")"
+printf '%s\\n' "${{line#* }}"
+exit "${{line%% *}}"
+''',
+    )
+    return {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "STUB_PS_RC": str(ps_rc),
+        "STUB_PS_OUTPUT": ps_output,
+    }
+
+
+INACTIVE_TIMERS = {
+    "webaccess-crawl4ai-warmup.timer": (3, "inactive"),
+    "webaccess-crawl4ai-restart.timer": (3, "inactive"),
+}
+
+
+def test_runbook_source_closed_check_accepts_stopped_source(tmp_path: Path) -> None:
+    block = runbook_block(runbook_section("#### 6.5.1", "#### 6.5.2"), host="code-factory")
+    env = writer_check_env(tmp_path, timer_states=INACTIVE_TIMERS)
+
+    result = run_runbook_block(block, env=env, cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "timers inactive" in result.stdout
+
+
+def test_runbook_source_closed_check_blocks_running_writer(tmp_path: Path) -> None:
+    block = runbook_block(runbook_section("#### 6.5.1", "#### 6.5.2"), host="code-factory")
+    env = writer_check_env(tmp_path, ps_output="gateway", timer_states=INACTIVE_TIMERS)
+
+    result = run_runbook_block(block, env=env, cwd=tmp_path)
+
+    assert result.returncode == 1
+    assert "source writer is running: gateway" in result.stdout
+
+
+def test_runbook_source_closed_check_blocks_compose_error(tmp_path: Path) -> None:
+    block = runbook_block(runbook_section("#### 6.5.1", "#### 6.5.2"), host="code-factory")
+    env = writer_check_env(tmp_path, ps_rc=1, timer_states=INACTIVE_TIMERS)
+
+    result = run_runbook_block(block, env=env, cwd=tmp_path)
+
+    assert result.returncode == 1
+    assert "refusing to assume the source is closed" in result.stdout
+
+
+def test_runbook_source_closed_check_blocks_active_timer(tmp_path: Path) -> None:
+    block = runbook_block(runbook_section("#### 6.5.1", "#### 6.5.2"), host="code-factory")
+    timers = dict(INACTIVE_TIMERS)
+    timers["webaccess-crawl4ai-restart.timer"] = (0, "active")
+    env = writer_check_env(tmp_path, timer_states=timers)
+
+    result = run_runbook_block(block, env=env, cwd=tmp_path)
+
+    assert result.returncode == 1
+    assert "is active" in result.stdout
+
+
+def test_runbook_source_closed_check_blocks_unknown_timer_state(tmp_path: Path) -> None:
+    block = runbook_block(runbook_section("#### 6.5.1", "#### 6.5.2"), host="code-factory")
+    timers = dict(INACTIVE_TIMERS)
+    timers["webaccess-crawl4ai-warmup.timer"] = (3, "unknown")
+    env = writer_check_env(tmp_path, timer_states=timers)
+
+    result = run_runbook_block(block, env=env, cwd=tmp_path)
+
+    assert result.returncode == 1
+    assert "expected inactive" in result.stdout
+
+
+def test_runbook_source_closed_check_blocks_systemctl_error(tmp_path: Path) -> None:
+    block = runbook_block(runbook_section("#### 6.5.1", "#### 6.5.2"), host="code-factory")
+    timers = dict(INACTIVE_TIMERS)
+    timers["webaccess-crawl4ai-warmup.timer"] = (4, "")
+    env = writer_check_env(tmp_path, timer_states=timers)
+
+    result = run_runbook_block(block, env=env, cwd=tmp_path)
+
+    assert result.returncode == 1
+    assert "cannot determine" in result.stdout
+
+
+def test_runbook_compose_blocks_define_compose_in_same_shell() -> None:
+    text = RUNBOOK.read_text(encoding="utf-8")
+    for index, block in enumerate(runbook_bash_blocks(text)):
+        if '"${COMPOSE[@]}"' not in block:
+            continue
+        assert "COMPOSE=(docker compose" in block, (
+            f"runbook bash block #{index} uses ${{COMPOSE[@]}} without defining "
+            "COMPOSE in the same shell; set -u would abort it"
+        )
+
+
+def test_runbook_issuance_failure_recovery_order() -> None:
+    recovery = runbook_section("#### Recovery после issuance failure", "#### Проверка DNS")
+    assert "recover_issuance_failure.sh stop" in recovery
+    assert "recover_issuance_failure.sh target" in recovery
+    assert "recover_issuance_failure.sh source" in recovery
+    assert "6.2 **без** maintenance" in recovery
+    # Reverse restore and the DNS decision are ordered, not DNS-first.
+    assert recovery.index("6.3 reverse restore") < recovery.index(
+        "**Только теперь** владелец возвращает A-запись"
+    )
+    assert "DNS switch не\nвыполняется вообще" in recovery
+    assert "RPO_MODE=smoke-only" in recovery
+
+    scenario_a = runbook_section("#### Сценарий A", "#### Сценарий B")
+    assert "recover_issuance_failure.sh stop" in scenario_a
+    assert "do not switch it" in scenario_a
+    scenario_b = runbook_section("#### Сценарий B", "#### Recovery после issuance failure")
+    assert "recover_issuance_failure.sh stop" in scenario_b
+    assert "TLS_FAILURE=1 deploy/hermes/caddy_site.sh rollback" in scenario_b
+
+    # 6.2 skips maintenance when the issuance failure marker is present.
+    frozen = runbook_section("### 6.2 Target maintenance", "### 6.3 Reverse restore")
+    assert "if [[ -e /root/webaccess-migration/state.tls_failed ]]; then" in frozen
+    assert "recover_issuance_failure.sh stop" in frozen
+    assert "test ! -e /root/webaccess-migration/state.tls_failed || {" not in frozen
+    # 6.3/6.4 gate the restore and the DNS decision on the marker.
+    reverse = runbook_section("### 6.3 Reverse restore", "### 6.4 DNS switch")
+    assert "recover_issuance_failure.sh target" in reverse
+    dns_switch = runbook_section("### 6.4 DNS switch", "### 6.5 Roll-forward")
+    assert "recover_issuance_failure.sh source" in dns_switch
+    assert "переключение пропускается" in dns_switch
+
+    # 6.5.3 never depends on COMPOSE from 6.5.2.
+    roll_forward = runbook_section("#### 6.5.3", "### 6.6")
+    assert "rollforward_failure.sh" in roll_forward
+    assert '"${COMPOSE[@]}"' not in roll_forward
+    assert "on failure" not in roll_forward  # no stale English stub left behind
+
+
+# --- Issuance-failure recovery guard -----------------------------------------
+
+
+BEGIN_MARK = "# >>> webaccess-ai managed site >>>"
+END_MARK = "# <<< webaccess-ai managed site <<<"
+
+
+def recover_env(
+    tmp_path: Path,
+    *,
+    tls_failed: bool = True,
+    managed_block: bool = False,
+    running: str = "",
+    ps_rc: int = 0,
+) -> dict[str, str]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "docker.log"
+    make_executable(
+        bin_dir / "docker",
+        f'''#!/bin/sh
+printf '%s\\n' "$*" >> "{log}"
+case "$*" in
+  *--services*) printf '%s\\n' "$STUB_RUNNING"; exit "$STUB_PS_RC";;
+esac
+exit 0
+''',
+    )
+    state = tmp_path / "state"
+    state.mkdir()
+    if tls_failed:
+        (state / "state.tls_failed").write_text("2026-11-24T00:00:00Z\n", encoding="utf-8")
+    body = 'other.example.test {\n\trespond "other"\n}\n'
+    if managed_block:
+        body += f'{BEGIN_MARK}\nsearch.example.test {{\n\trespond "ok"\n}}\n{END_MARK}\n'
+    caddyfile = tmp_path / "Caddyfile"
+    caddyfile.write_text(body, encoding="utf-8")
+    return {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "WAI_ROOT": str(tmp_path),
+        "STATE_DIR": str(state),
+        "CADDYFILE": str(caddyfile),
+        "STUB_RUNNING": running,
+        "STUB_PS_RC": str(ps_rc),
+    }
+
+
+def write_rollback_artifacts(state: Path) -> None:
+    for name, body in (
+        ("rollback.dump", "dump\n"),
+        ("target-pre-rollback.snapshot", "snapshot\n"),
+    ):
+        path = state / name
+        path.write_text(body, encoding="utf-8")
+        digest = subprocess.run(
+            ["sha256sum", str(path)], text=True, capture_output=True, check=True
+        ).stdout
+        Path(str(path) + ".sha256").write_text(digest, encoding="utf-8")
+
+
+def test_recover_issuance_failure_requires_marker(tmp_path: Path) -> None:
+    env = recover_env(tmp_path, tls_failed=False)
+
+    for mode in ("stop", "target", "source"):
+        result = run_script(RECOVER_SCRIPT, [mode], env=env, cwd=tmp_path)
+        assert result.returncode == 1
+        assert "no issuance failure recorded" in result.stderr
+
+
+def test_recover_issuance_failure_rejects_live_managed_block(tmp_path: Path) -> None:
+    env = recover_env(tmp_path, managed_block=True)
+
+    result = run_script(RECOVER_SCRIPT, ["stop"], env=env, cwd=tmp_path)
+
+    assert result.returncode == 1
+    assert "managed block is still present" in result.stderr
+
+
+def test_recover_issuance_failure_stop_stops_writers(tmp_path: Path) -> None:
+    env = recover_env(tmp_path)
+
+    result = run_script(RECOVER_SCRIPT, ["stop"], env=env, cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    log = (tmp_path / "docker.log").read_text(encoding="utf-8")
+    assert "stop gateway" in log
+    assert "stop gateway-preflight" in log
+    assert "skip maintenance" in result.stdout
+
+
+def test_recover_issuance_failure_stop_fails_closed_on_compose_error(
+    tmp_path: Path,
+) -> None:
+    env = recover_env(tmp_path, ps_rc=1)
+
+    result = run_script(RECOVER_SCRIPT, ["stop"], env=env, cwd=tmp_path)
+
+    assert result.returncode == 1
+    assert "cannot prove the target is stopped" in result.stderr
+
+
+def test_recover_issuance_failure_stop_rejects_running_gateway(tmp_path: Path) -> None:
+    env = recover_env(tmp_path, running="gateway")
+
+    result = run_script(RECOVER_SCRIPT, ["stop"], env=env, cwd=tmp_path)
+
+    assert result.returncode == 1
+    assert "still running" in result.stderr
+
+
+def test_recover_issuance_failure_target_requires_artifacts(tmp_path: Path) -> None:
+    env = recover_env(tmp_path)
+
+    result = run_script(RECOVER_SCRIPT, ["target"], env=env, cwd=tmp_path)
+
+    assert result.returncode == 1
+    assert "no rollback artifacts" in result.stderr
+
+
+def test_recover_issuance_failure_target_gate_before_dns_switch(tmp_path: Path) -> None:
+    env = recover_env(tmp_path)
+    write_rollback_artifacts(Path(env["STATE_DIR"]))
+
+    result = run_script(RECOVER_SCRIPT, ["target"], env=env, cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "DNS still points at the target" in result.stdout
+    assert "only then let the owner switch DNS" in result.stdout
+    assert "rpo=reverse-restore" in result.stdout
+
+
+def test_recover_issuance_failure_rejects_tampered_artifact(tmp_path: Path) -> None:
+    env = recover_env(tmp_path)
+    state = Path(env["STATE_DIR"])
+    write_rollback_artifacts(state)
+    (state / "rollback.dump").write_text("tampered\n", encoding="utf-8")
+
+    result = run_script(RECOVER_SCRIPT, ["target"], env=env, cwd=tmp_path)
+
+    assert result.returncode == 1
+    assert "does not match its recorded hash" in result.stderr
+
+
+def test_recover_issuance_failure_source_mode_never_switches_dns(tmp_path: Path) -> None:
+    env = recover_env(tmp_path)
+    write_rollback_artifacts(Path(env["STATE_DIR"]))
+
+    result = run_script(RECOVER_SCRIPT, ["source"], env=env, cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "do not switch it again" in result.stdout
+
+
+def test_recover_issuance_failure_source_mode_requires_smoke_only_approval(
+    tmp_path: Path,
+) -> None:
+    env = recover_env(tmp_path)
+
+    result = run_script(RECOVER_SCRIPT, ["source"], env=env, cwd=tmp_path)
+
+    assert result.returncode == 1
+    assert "RPO_MODE=smoke-only" in result.stderr
+
+    approved = dict(env, RPO_MODE="smoke-only")
+    result = run_script(RECOVER_SCRIPT, ["source"], env=approved, cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert "rpo=smoke-only" in result.stdout
+
+
+def test_recover_issuance_failure_rejects_unknown_mode(tmp_path: Path) -> None:
+    result = run_script(RECOVER_SCRIPT, ["bogus"], env=recover_env(tmp_path), cwd=tmp_path)
+
+    assert result.returncode == 2
+    assert "usage:" in result.stderr
+
+
+# --- Roll-forward failure handler --------------------------------------------
+
+
+def rollforward_env(
+    tmp_path: Path,
+    *,
+    tls_failed: bool = False,
+    maintenance_rc: int = 0,
+    stop_rc: int = 0,
+) -> dict[str, str]:
+    log = tmp_path / "ops.log"
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "state.kind").write_text("activated\n", encoding="utf-8")
+    if tls_failed:
+        (state / "state.tls_failed").write_text("2026-11-24T00:00:00Z\n", encoding="utf-8")
+    caddyfile = tmp_path / "Caddyfile"
+    caddyfile.write_text(
+        'other.example.test {\n\trespond "other"\n}\n'
+        f'{BEGIN_MARK}\nsearch.example.test {{\n\trespond "ok"\n}}\n{END_MARK}\n',
+        encoding="utf-8",
+    )
+    caddy_stub = make_executable(
+        tmp_path / "caddy_site.sh",
+        f'''#!/bin/sh
+printf 'caddy %s\\n' "$1" >> "{log}"
+[ "$1" = maintenance ] && exit {maintenance_rc}
+exit 0
+''',
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    make_executable(
+        bin_dir / "docker",
+        f'''#!/bin/sh
+printf 'docker %s\\n' "$*" >> "{log}"
+exit {stop_rc}
+''',
+    )
+    return {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "WAI_ROOT": str(tmp_path),
+        "STATE_DIR": str(state),
+        "CADDYFILE": str(caddyfile),
+        "CADDY_SITE": str(caddy_stub),
+    }
+
+
+def test_rollforward_failure_sets_maintenance_before_stopping_gateway(
+    tmp_path: Path,
+) -> None:
+    env = rollforward_env(tmp_path)
+
+    result = run_script(ROLLFORWARD_FAILURE_SCRIPT, [], env=env, cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    log = (tmp_path / "ops.log").read_text(encoding="utf-8").splitlines()
+    assert log[0] == "caddy maintenance"
+    assert log.index("caddy maintenance") < log.index(
+        next(line for line in log if line.startswith("docker ") and "stop gateway" in line)
+    )
+    assert "gateway stopped" in result.stdout
+
+
+def test_rollforward_failure_uses_rollback_when_tls_failed(tmp_path: Path) -> None:
+    env = rollforward_env(tmp_path, tls_failed=True)
+
+    result = run_script(ROLLFORWARD_FAILURE_SCRIPT, [], env=env, cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    log = (tmp_path / "ops.log").read_text(encoding="utf-8")
+    assert "caddy rollback" in log
+    assert "caddy maintenance" not in log
+
+
+def test_rollforward_failure_falls_back_and_still_stops_gateway(
+    tmp_path: Path,
+) -> None:
+    env = rollforward_env(tmp_path, maintenance_rc=1)
+
+    result = run_script(ROLLFORWARD_FAILURE_SCRIPT, [], env=env, cwd=tmp_path)
+
+    assert result.returncode == 1
+    log = (tmp_path / "ops.log").read_text(encoding="utf-8")
+    assert "caddy rollback" in log
+    assert "stop gateway" in log
+    assert "stop gateway-preflight" in log
+    assert "could not restore the safe state" in result.stderr
+
+
+def test_rollforward_failure_reports_failed_stop(tmp_path: Path) -> None:
+    env = rollforward_env(tmp_path, stop_rc=1)
+
+    result = run_script(ROLLFORWARD_FAILURE_SCRIPT, [], env=env, cwd=tmp_path)
+
+    assert result.returncode == 1
+    assert "could not restore the safe state" in result.stderr
+
+
+def test_rollforward_failure_requires_caddyfile(tmp_path: Path) -> None:
+    env = rollforward_env(tmp_path)
+    Path(env["CADDYFILE"]).unlink()
+
+    result = run_script(ROLLFORWARD_FAILURE_SCRIPT, [], env=env, cwd=tmp_path)
+
+    assert result.returncode == 1
+    assert "missing or empty Caddyfile" in result.stderr
