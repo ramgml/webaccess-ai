@@ -79,6 +79,9 @@ docker compose up -d --build
 docker compose run --rm gateway uv run --no-dev alembic upgrade head
 ```
 
+Плановая миграция на `hermes-orenda` (target override, Caddy, restore и
+rollback): [docs/migrations/2026-11-24-hermes-orenda.md](docs/migrations/2026-11-24-hermes-orenda.md).
+
 ### Бэкапы
 
 ```bash

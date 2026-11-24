@@ -14,11 +14,20 @@ repos:
     rev: v5.0.0
     hooks:
       - id: check-yaml
+        # Compose-only !reset tags are not valid PyYAML; the target override is
+        # validated by the hermes-config hook below instead.
+        exclude: ^deploy/hermes/docker-compose\.hermes\.yml$
       - id: check-added-large-files
         args: ["--maxkb=500"]
 
   - repo: local
     hooks:
+      - id: hermes-config
+        name: hermes target config
+        entry: python3 deploy/hermes/check_config.py
+        language: system
+        pass_filenames: false
+        files: ^(docker-compose\.yml|deploy/hermes/)
       - id: ty
         name: ty check
         entry: uv run ty check
