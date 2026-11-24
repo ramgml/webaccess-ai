@@ -3,7 +3,7 @@
 #
 # A failed issuance leaves three invariants on the target no matter where DNS
 # points:
-#   * `state.tls_failed` is recorded (written by `TLS_FAILURE=1 rollback`);
+#   * `state.tls_failed` is recorded by the guarded cleanup (`TLS_FAILURE=1`);
 #   * the managed block is removed from the live Caddyfile;
 #   * the target gateway is stopped.
 # `maintenance` must not run in this state: it would re-add the HTTPS hostname
@@ -20,15 +20,16 @@
 # database requires RPO_MODE=smoke-only and a recorded owner approval.
 #
 # Modes:
-#   stop    stop gateway/gateway-preflight and verify the invariants (run right
-#           after `TLS_FAILURE=1 rollback`, and again from 6.2)
+#   cleanup stop both gateways first, then `TLS_FAILURE=1 rollback`, then verify
+#           marker/block/stopped state; errors are accumulated but never skip a
+#           later step, and success requires all three invariants
 #   target  invariants plus verified rollback dump/target snapshot; run it after
 #           the dump and before 6.3/DNS
 #   source  invariants plus verified inputs or the smoke-only approval; run it
 #           once DNS is back on the source
 #
 # Usage (host: hermes-orenda):
-#   deploy/hermes/recover_issuance_failure.sh stop
+#   deploy/hermes/recover_issuance_failure.sh cleanup
 #   deploy/hermes/recover_issuance_failure.sh target
 #   deploy/hermes/recover_issuance_failure.sh source
 #
@@ -36,6 +37,7 @@
 #   WAI_ROOT   /srv/webaccess-ai
 #   STATE_DIR  /root/webaccess-migration
 #   CADDYFILE  /etc/caddy/Caddyfile
+#   CADDY_SITE <repo>/deploy/hermes/caddy_site.sh
 #   RPO_MODE   smoke-only (only with written owner approval)
 
 set -euo pipefail
@@ -44,6 +46,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="${WAI_ROOT:-$(cd -- "$SCRIPT_DIR/../.." && pwd)}"
 STATE_DIR="${STATE_DIR:-/root/webaccess-migration}"
 CADDYFILE="${CADDYFILE:-/etc/caddy/Caddyfile}"
+CADDY_SITE="${CADDY_SITE:-$ROOT/deploy/hermes/caddy_site.sh}"
 TLS_FAILED="$STATE_DIR/state.tls_failed"
 COMPOSE=(docker compose --project-directory "$ROOT" \
 	--project-name webaccess-ai-hermes \
@@ -58,7 +61,7 @@ die() {
 }
 
 usage() {
-	echo "usage: $0 {stop|target|source}" >&2
+	echo "usage: $0 {cleanup|target|source}" >&2
 	exit 2
 }
 
@@ -87,11 +90,72 @@ require_gateway_stopped() {
 	done
 }
 
+# Both stops are always attempted and their status is accumulated: a failing
+# Caddy step must never leave a writer running.
 stop_writers() {
-	"${COMPOSE[@]}" --profile hermes --profile production stop gateway ||
-		die "could not stop the target gateway"
-	"${COMPOSE[@]}" --profile hermes --profile preflight stop gateway-preflight ||
-		die "could not stop the target gateway-preflight"
+	local rc=0
+	"${COMPOSE[@]}" --profile hermes --profile production stop gateway || rc=1
+	"${COMPOSE[@]}" --profile hermes --profile preflight stop gateway-preflight || rc=1
+	return "$rc"
+}
+
+has_managed_block() {
+	grep -Fqx "$BEGIN_MARK" "$1" || grep -Fqx "$END_MARK" "$1"
+}
+
+record_failure_marker() {
+	[[ -e "$TLS_FAILED" ]] && return 0
+	install -d -m 0700 "$STATE_DIR" 2>/dev/null || true
+	umask 077
+	printf '%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$TLS_FAILED"
+}
+
+# Single guarded cleanup for a failed issuance: stop the gateways first, roll
+# Caddy back with the failure marker, then verify every invariant. Errors are
+# accumulated so the next step always runs; success is reported only when the
+# marker exists, the managed block is gone and both gateways are stopped.
+cleanup() {
+	local rc=0 running service
+	stop_writers || rc=1
+
+	if [[ -x "$CADDY_SITE" ]] && [[ -s "$CADDYFILE" ]]; then
+		TLS_FAILURE=1 "$CADDY_SITE" rollback || rc=1
+	else
+		[[ -x "$CADDY_SITE" ]] ||
+			echo "FAIL: missing caddy_site.sh: $CADDY_SITE" >&2
+		[[ -s "$CADDYFILE" ]] ||
+			echo "FAIL: missing or empty Caddyfile: $CADDYFILE" >&2
+		rc=1
+	fi
+	record_failure_marker || {
+		echo "FAIL: could not record $TLS_FAILED" >&2
+		rc=1
+	}
+
+	if ! running="$(compose_running_services)"; then
+		echo "FAIL: docker compose ps failed; cannot prove the gateways are stopped" >&2
+		running=""
+		rc=1
+	fi
+	for service in gateway gateway-preflight; do
+		if printf '%s\n' "$running" | grep -Fxq "$service"; then
+			echo "FAIL: target service '$service' is still running" >&2
+			rc=1
+		fi
+	done
+	if [[ ! -e "$TLS_FAILED" ]]; then
+		echo "FAIL: issuance marker was not recorded: $TLS_FAILED" >&2
+		rc=1
+	fi
+	if [[ -s "$CADDYFILE" ]] && has_managed_block "$CADDYFILE"; then
+		echo "FAIL: managed block is still present in $CADDYFILE" >&2
+		rc=1
+	fi
+
+	[[ "$rc" == "0" ]] ||
+		die "cleanup incomplete: gateways/Caddy state is not safe; inspect before retrying"
+	echo "cleanup: OK gateways stopped, managed block removed, TLS issue recorded in $TLS_FAILED"
+	echo "cleanup: next: 6.2 freeze/snapshot/dump without maintenance"
 }
 
 check_artifacts() {
@@ -128,23 +192,22 @@ require_recovery_inputs() {
 
 mode="${1:-}"
 case "$mode" in
-stop | target | source) ;;
+cleanup | target | source) ;;
 *) usage ;;
 esac
+
+# Cleanup never trusts the marker, the Caddyfile or the block state: it stops
+# the writers first and only then verifies them.
+if [[ "$mode" == "cleanup" ]]; then
+	cleanup
+	exit 0
+fi
 
 require_file "$CADDYFILE"
 [[ -e "$TLS_FAILED" ]] ||
 	die "no issuance failure recorded ($TLS_FAILED); this guard only covers TLS/ACME failures"
-if grep -Fqx "$BEGIN_MARK" "$CADDYFILE" || grep -Fqx "$END_MARK" "$CADDYFILE"; then
-	die "managed block is still present in $CADDYFILE; run TLS_FAILURE=1 deploy/hermes/caddy_site.sh rollback first"
-fi
-
-if [[ "$mode" == "stop" ]]; then
-	stop_writers
-	require_gateway_stopped
-	echo "recover: gateway stopped, managed block removed, TLS issue recorded; skip maintenance (it would restart ACME)"
-	echo "recover: OK mode=stop; next: 6.2 freeze/snapshot/dump without maintenance"
-	exit 0
+if has_managed_block "$CADDYFILE"; then
+	die "managed block is still present in $CADDYFILE; run deploy/hermes/recover_issuance_failure.sh cleanup first"
 fi
 
 require_gateway_stopped

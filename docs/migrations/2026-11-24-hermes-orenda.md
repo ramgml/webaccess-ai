@@ -774,8 +774,7 @@ sha256sum -c "$TARGET_STATE/state.sha256"
 test "$(cat "$TARGET_STATE/state.kind")" = activated
 timeout 180 deploy/hermes/wait_target_health.sh || {
   echo "STOP: TLS/health timeout; DNS still points at the source, do not switch it";
-  TLS_FAILURE=1 deploy/hermes/caddy_site.sh rollback;
-  deploy/hermes/recover_issuance_failure.sh stop;
+  deploy/hermes/recover_issuance_failure.sh cleanup;
   echo "next: shared issuance-failure recovery in 4.6 (mode source)";
   exit 1;
 }
@@ -821,17 +820,23 @@ sha256sum -c /root/webaccess-migration/state.sha256
 test "$(cat /root/webaccess-migration/state.kind)" = activated
 timeout 180 deploy/hermes/wait_target_health.sh || {
   echo "STOP: certificate/health timeout; removing managed block and stopping the gateway";
-  TLS_FAILURE=1 deploy/hermes/caddy_site.sh rollback;
-  deploy/hermes/recover_issuance_failure.sh stop;
+  deploy/hermes/recover_issuance_failure.sh cleanup;
   exit 1;
 }
 ```
 
-`TLS_FAILURE=1 rollback` записывает `state.tls_failed`. **Не вызывайте
-`maintenance` после issuance failure**: он снова добавит HTTPS hostname и
-запустит ACME. Managed block остаётся удалённым, target gateway остановлен,
-поэтому вместо 503 клиенты получают отказ соединения — для этого состояния это
-ожидаемо.
+`recover_issuance_failure.sh cleanup` — единая guarded-команда: он **сначала**
+пытается остановить `gateway` и `gateway-preflight` (независимо от Caddy), затем
+выполняет `deploy/hermes/caddy_site.sh rollback` с `TLS_FAILURE=1`, собирает rc
+обеих частей и только после этого проверяет инварианты. Ошибка Caddy/reload или
+Compose не прерывает cleanup, но делает его non-zero; повторный запуск
+безопасен. Успех возможен только когда `state.tls_failed` записан, managed block
+удалён и оба gateway подтверждённо остановлены.
+
+**Не вызывайте `maintenance` после issuance failure**: он снова добавит HTTPS
+hostname и запустит ACME. Managed block остаётся удалённым, target gateway
+остановлен, поэтому вместо 503 клиенты получают отказ соединения — для этого
+состояния это ожидаемо.
 
 #### Recovery после issuance failure (общий для A и B)
 
@@ -842,7 +847,7 @@ fail-closed артефакты в трёх точках:
 
 | Когда | Команда | Что проверяет |
 |---|---|---|
-| сразу после failure | `recover_issuance_failure.sh stop` | marker, отсутствие managed block, gateway остановлен (handler уже вызвал) |
+| сразу после failure | `recover_issuance_failure.sh cleanup` | сначала стоп обоих gateway, затем `TLS_FAILURE=1 rollback`; успех = marker, block удалён, gateway остановлены |
 | после dump | `recover_issuance_failure.sh target` | то же + `rollback.dump`/`target-pre-rollback.snapshot` и sidecar-хэши |
 | после DNS switch / при DNS на source | `recover_issuance_failure.sh source` | то же + входы или явный `RPO_MODE=smoke-only` |
 
@@ -997,7 +1002,7 @@ test -s /root/webaccess-migration/state.tls
 if [[ -e /root/webaccess-migration/state.tls_failed ]]; then
   # Issuance failure: maintenance would re-add the hostname and restart ACME.
   # The gateway is already stopped and the managed block removed.
-  deploy/hermes/recover_issuance_failure.sh stop
+  deploy/hermes/recover_issuance_failure.sh cleanup
   echo "issuance failure: maintenance and the 503 probe are skipped; continue with freeze/snapshot/dump"
 else
   deploy/hermes/caddy_site.sh check-production

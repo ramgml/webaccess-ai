@@ -1205,9 +1205,11 @@ def test_runbook_commands_and_state_order_match_scripts() -> None:
     ]
     assert 'test "$status" = 503' in maintenance_section
     assert "healthz || true" not in text
-    # The issuance-failure path never re-adds the HTTPS hostname.
+    # The issuance-failure path never re-adds the HTTPS hostname and never
+    # runs a fail-fast rollback before the guarded cleanup.
     scenario_b = text[text.index("#### Сценарий B") : text.index("#### Проверка DNS")]
-    assert "TLS_FAILURE=1 deploy/hermes/caddy_site.sh rollback" in scenario_b
+    assert "recover_issuance_failure.sh cleanup" in scenario_b
+    assert "TLS_FAILURE=1 deploy/hermes/caddy_site.sh rollback" not in scenario_b
     assert "после issuance failure" in scenario_b
     # Reverse restore is still the default before a DNS switch.
     assert "### 6.6 Rollback до DNS switch" in text
@@ -1362,7 +1364,7 @@ def test_runbook_compose_blocks_define_compose_in_same_shell() -> None:
 
 def test_runbook_issuance_failure_recovery_order() -> None:
     recovery = runbook_section("#### Recovery после issuance failure", "#### Проверка DNS")
-    assert "recover_issuance_failure.sh stop" in recovery
+    assert "recover_issuance_failure.sh cleanup" in recovery
     assert "recover_issuance_failure.sh target" in recovery
     assert "recover_issuance_failure.sh source" in recovery
     assert "6.2 **без** maintenance" in recovery
@@ -1374,16 +1376,24 @@ def test_runbook_issuance_failure_recovery_order() -> None:
     assert "RPO_MODE=smoke-only" in recovery
 
     scenario_a = runbook_section("#### Сценарий A", "#### Сценарий B")
-    assert "recover_issuance_failure.sh stop" in scenario_a
-    assert "do not switch it" in scenario_a
     scenario_b = runbook_section("#### Сценарий B", "#### Recovery после issuance failure")
-    assert "recover_issuance_failure.sh stop" in scenario_b
-    assert "TLS_FAILURE=1 deploy/hermes/caddy_site.sh rollback" in scenario_b
+    # Both handlers run one guarded cleanup, not a fail-fast rollback plus a
+    # separate recovery command.
+    for label, section in (("A", scenario_a), ("B", scenario_b)):
+        handler = next(
+            block for block in runbook_bash_blocks(section) if "wait_target_health.sh || {" in block
+        )
+        assert "recover_issuance_failure.sh cleanup" in handler, label
+        assert "TLS_FAILURE=1" not in handler, label
+        assert "stop gateway" not in handler, label
+        assert "recover_issuance_failure.sh stop" not in handler, label
+    assert "do not switch it" in scenario_a
 
     # 6.2 skips maintenance when the issuance failure marker is present.
     frozen = runbook_section("### 6.2 Target maintenance", "### 6.3 Reverse restore")
     assert "if [[ -e /root/webaccess-migration/state.tls_failed ]]; then" in frozen
-    assert "recover_issuance_failure.sh stop" in frozen
+    assert "recover_issuance_failure.sh cleanup" in frozen
+    assert "TLS_FAILURE=1 deploy/hermes/caddy_site.sh rollback" not in frozen
     assert "test ! -e /root/webaccess-migration/state.tls_failed || {" not in frozen
     # 6.3/6.4 gate the restore and the DNS decision on the marker.
     reverse = runbook_section("### 6.3 Reverse restore", "### 6.4 DNS switch")
@@ -1413,17 +1423,38 @@ def recover_env(
     managed_block: bool = False,
     running: str = "",
     ps_rc: int = 0,
+    stop_rc: int = 0,
+    rollback_rc: int = 0,
+    remove_block: bool = True,
 ) -> dict[str, str]:
+    log = tmp_path / "ops.log"
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    log = tmp_path / "docker.log"
     make_executable(
         bin_dir / "docker",
         f'''#!/bin/sh
-printf '%s\\n' "$*" >> "{log}"
+printf 'docker %s\\n' "$*" >> "{log}"
 case "$*" in
   *--services*) printf '%s\\n' "$STUB_RUNNING"; exit "$STUB_PS_RC";;
+  *stop*) exit "$STUB_STOP_RC";;
 esac
+exit 0
+''',
+    )
+    base = 'other.example.test {\n\trespond "other"\n}\n'
+    block = f'{BEGIN_MARK}\nsearch.example.test {{\n\trespond "ok"\n}}\n{END_MARK}\n'
+    caddyfile = tmp_path / "Caddyfile"
+    caddyfile.write_text(base + (block if managed_block else ""), encoding="utf-8")
+    caddy_stub = make_executable(
+        tmp_path / "caddy_site.sh",
+        f'''#!/bin/sh
+printf 'caddy %s\\n' "$1" >> "{log}"
+if [ "$1" = rollback ]; then
+  [ "$STUB_ROLLBACK_RC" = 0 ] || exit "$STUB_ROLLBACK_RC"
+  if [ "$STUB_REMOVE_BLOCK" = 1 ]; then
+    printf '%s\\n' "$STUB_CLEAN_CADDYFILE" > "$CADDYFILE"
+  fi
+fi
 exit 0
 ''',
     )
@@ -1431,19 +1462,27 @@ exit 0
     state.mkdir()
     if tls_failed:
         (state / "state.tls_failed").write_text("2026-11-24T00:00:00Z\n", encoding="utf-8")
-    body = 'other.example.test {\n\trespond "other"\n}\n'
-    if managed_block:
-        body += f'{BEGIN_MARK}\nsearch.example.test {{\n\trespond "ok"\n}}\n{END_MARK}\n'
-    caddyfile = tmp_path / "Caddyfile"
-    caddyfile.write_text(body, encoding="utf-8")
     return {
         "PATH": f"{bin_dir}:/usr/bin:/bin",
         "WAI_ROOT": str(tmp_path),
         "STATE_DIR": str(state),
         "CADDYFILE": str(caddyfile),
+        "CADDY_SITE": str(caddy_stub),
         "STUB_RUNNING": running,
         "STUB_PS_RC": str(ps_rc),
+        "STUB_STOP_RC": str(stop_rc),
+        "STUB_ROLLBACK_RC": str(rollback_rc),
+        "STUB_REMOVE_BLOCK": "1" if remove_block else "0",
+        "STUB_CLEAN_CADDYFILE": base,
     }
+
+
+def ops_log(tmp_path: Path) -> list[str]:
+    return (tmp_path / "ops.log").read_text(encoding="utf-8").splitlines()
+
+
+def stop_calls(log: list[str]) -> list[str]:
+    return [line for line in log if line.startswith("docker ") and " stop " in line]
 
 
 def write_rollback_artifacts(state: Path) -> None:
@@ -1459,57 +1498,136 @@ def write_rollback_artifacts(state: Path) -> None:
         Path(str(path) + ".sha256").write_text(digest, encoding="utf-8")
 
 
-def test_recover_issuance_failure_requires_marker(tmp_path: Path) -> None:
+def test_recover_gate_requires_marker(tmp_path: Path) -> None:
     env = recover_env(tmp_path, tls_failed=False)
 
-    for mode in ("stop", "target", "source"):
+    for mode in ("target", "source"):
         result = run_script(RECOVER_SCRIPT, [mode], env=env, cwd=tmp_path)
         assert result.returncode == 1
         assert "no issuance failure recorded" in result.stderr
 
 
-def test_recover_issuance_failure_rejects_live_managed_block(tmp_path: Path) -> None:
+def test_recover_gate_rejects_live_managed_block(tmp_path: Path) -> None:
     env = recover_env(tmp_path, managed_block=True)
 
-    result = run_script(RECOVER_SCRIPT, ["stop"], env=env, cwd=tmp_path)
+    for mode in ("target", "source"):
+        result = run_script(RECOVER_SCRIPT, [mode], env=env, cwd=tmp_path)
+        assert result.returncode == 1
+        assert "run deploy/hermes/recover_issuance_failure.sh cleanup first" in (result.stderr)
+
+
+def test_cleanup_stops_gateways_even_when_rollback_fails(tmp_path: Path) -> None:
+    env = recover_env(tmp_path, managed_block=True, remove_block=False, rollback_rc=1)
+
+    result = run_script(RECOVER_SCRIPT, ["cleanup"], env=env, cwd=tmp_path)
 
     assert result.returncode == 1
-    assert "managed block is still present" in result.stderr
+    assert "cleanup incomplete" in result.stderr
+    log = ops_log(tmp_path)
+    assert len(stop_calls(log)) == 2
+    assert any("rollback" in line for line in log if line.startswith("caddy "))
+    # Writers are stopped first: a broken Caddy step cannot keep them running.
+    gateway_stop = next(
+        index
+        for index, line in enumerate(log)
+        if line.startswith("docker ")
+        and " stop gateway" in line
+        and "gateway-preflight" not in line
+    )
+    rollback = next(
+        index for index, line in enumerate(log) if line.startswith("caddy ") and "rollback" in line
+    )
+    assert gateway_stop < rollback
+    # The marker is still recorded, so a retry cannot re-add the hostname.
+    assert (Path(env["STATE_DIR"]) / "state.tls_failed").is_file()
 
 
-def test_recover_issuance_failure_stop_stops_writers(tmp_path: Path) -> None:
-    env = recover_env(tmp_path)
+def test_cleanup_verifies_gateways_are_stopped(tmp_path: Path) -> None:
+    env = recover_env(tmp_path, running="gateway-preflight")
 
-    result = run_script(RECOVER_SCRIPT, ["stop"], env=env, cwd=tmp_path)
-
-    assert result.returncode == 0, result.stderr
-    log = (tmp_path / "docker.log").read_text(encoding="utf-8")
-    assert "stop gateway" in log
-    assert "stop gateway-preflight" in log
-    assert "skip maintenance" in result.stdout
-
-
-def test_recover_issuance_failure_stop_fails_closed_on_compose_error(
-    tmp_path: Path,
-) -> None:
-    env = recover_env(tmp_path, ps_rc=1)
-
-    result = run_script(RECOVER_SCRIPT, ["stop"], env=env, cwd=tmp_path)
-
-    assert result.returncode == 1
-    assert "cannot prove the target is stopped" in result.stderr
-
-
-def test_recover_issuance_failure_stop_rejects_running_gateway(tmp_path: Path) -> None:
-    env = recover_env(tmp_path, running="gateway")
-
-    result = run_script(RECOVER_SCRIPT, ["stop"], env=env, cwd=tmp_path)
+    result = run_script(RECOVER_SCRIPT, ["cleanup"], env=env, cwd=tmp_path)
 
     assert result.returncode == 1
     assert "still running" in result.stderr
+    assert len(stop_calls(ops_log(tmp_path))) == 2
 
 
-def test_recover_issuance_failure_target_requires_artifacts(tmp_path: Path) -> None:
+def test_cleanup_fails_closed_on_compose_ps_error(tmp_path: Path) -> None:
+    env = recover_env(tmp_path, ps_rc=1)
+
+    result = run_script(RECOVER_SCRIPT, ["cleanup"], env=env, cwd=tmp_path)
+
+    assert result.returncode == 1
+    assert "cannot prove the gateways are stopped" in result.stderr
+    log = ops_log(tmp_path)
+    assert len(stop_calls(log)) == 2
+    assert any("rollback" in line for line in log if line.startswith("caddy "))
+
+
+def test_cleanup_accumulates_compose_stop_error(tmp_path: Path) -> None:
+    env = recover_env(tmp_path, managed_block=True, stop_rc=1)
+
+    result = run_script(RECOVER_SCRIPT, ["cleanup"], env=env, cwd=tmp_path)
+
+    assert result.returncode == 1
+    assert "cleanup incomplete" in result.stderr
+    log = ops_log(tmp_path)
+    # Both stops are attempted and the Caddy step still runs.
+    assert len(stop_calls(log)) == 2
+    assert any("rollback" in line for line in log if line.startswith("caddy "))
+
+    # State itself is clean, so a retry with a working Compose succeeds.
+    retry = dict(env, STUB_STOP_RC="0")
+    result = run_script(RECOVER_SCRIPT, ["cleanup"], env=retry, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+
+
+def test_cleanup_records_marker_when_rollback_fails(tmp_path: Path) -> None:
+    env = recover_env(
+        tmp_path, tls_failed=False, managed_block=True, remove_block=False, rollback_rc=1
+    )
+
+    result = run_script(RECOVER_SCRIPT, ["cleanup"], env=env, cwd=tmp_path)
+
+    assert result.returncode == 1
+    assert (Path(env["STATE_DIR"]) / "state.tls_failed").is_file()
+    # The missing marker does not stop the guarded cleanup from stopping both
+    # gateways before it touches Caddy.
+    assert len(stop_calls(ops_log(tmp_path))) == 2
+
+
+def test_cleanup_stops_gateways_before_caddyfile_check(tmp_path: Path) -> None:
+    env = recover_env(tmp_path)
+    Path(env["CADDYFILE"]).unlink()
+
+    result = run_script(RECOVER_SCRIPT, ["cleanup"], env=env, cwd=tmp_path)
+
+    assert result.returncode == 1
+    assert "missing or empty Caddyfile" in result.stderr
+    log = ops_log(tmp_path)
+    assert len(stop_calls(log)) == 2
+    # The Caddy step is skipped, not run against a missing file.
+    assert not any(line.startswith("caddy ") for line in log)
+    assert (Path(env["STATE_DIR"]) / "state.tls_failed").is_file()
+
+
+def test_cleanup_succeeds_and_is_idempotent(tmp_path: Path) -> None:
+    env = recover_env(tmp_path, tls_failed=False, managed_block=True)
+    caddyfile = Path(env["CADDYFILE"])
+
+    first = run_script(RECOVER_SCRIPT, ["cleanup"], env=env, cwd=tmp_path)
+    assert first.returncode == 0, first.stderr
+    assert "cleanup: OK" in first.stdout
+    assert BEGIN_MARK not in caddyfile.read_text(encoding="utf-8")
+    assert (Path(env["STATE_DIR"]) / "state.tls_failed").is_file()
+
+    second = run_script(RECOVER_SCRIPT, ["cleanup"], env=env, cwd=tmp_path)
+    assert second.returncode == 0, second.stderr
+    rollbacks = [line for line in ops_log(tmp_path) if line == "caddy rollback"]
+    assert len(rollbacks) == 2
+
+
+def test_recover_target_requires_artifacts(tmp_path: Path) -> None:
     env = recover_env(tmp_path)
 
     result = run_script(RECOVER_SCRIPT, ["target"], env=env, cwd=tmp_path)
@@ -1518,7 +1636,7 @@ def test_recover_issuance_failure_target_requires_artifacts(tmp_path: Path) -> N
     assert "no rollback artifacts" in result.stderr
 
 
-def test_recover_issuance_failure_target_gate_before_dns_switch(tmp_path: Path) -> None:
+def test_recover_target_gate_before_dns_switch(tmp_path: Path) -> None:
     env = recover_env(tmp_path)
     write_rollback_artifacts(Path(env["STATE_DIR"]))
 
@@ -1530,7 +1648,7 @@ def test_recover_issuance_failure_target_gate_before_dns_switch(tmp_path: Path) 
     assert "rpo=reverse-restore" in result.stdout
 
 
-def test_recover_issuance_failure_rejects_tampered_artifact(tmp_path: Path) -> None:
+def test_recover_rejects_tampered_artifact(tmp_path: Path) -> None:
     env = recover_env(tmp_path)
     state = Path(env["STATE_DIR"])
     write_rollback_artifacts(state)
@@ -1542,7 +1660,7 @@ def test_recover_issuance_failure_rejects_tampered_artifact(tmp_path: Path) -> N
     assert "does not match its recorded hash" in result.stderr
 
 
-def test_recover_issuance_failure_source_mode_never_switches_dns(tmp_path: Path) -> None:
+def test_recover_source_mode_never_switches_dns(tmp_path: Path) -> None:
     env = recover_env(tmp_path)
     write_rollback_artifacts(Path(env["STATE_DIR"]))
 
@@ -1552,9 +1670,7 @@ def test_recover_issuance_failure_source_mode_never_switches_dns(tmp_path: Path)
     assert "do not switch it again" in result.stdout
 
 
-def test_recover_issuance_failure_source_mode_requires_smoke_only_approval(
-    tmp_path: Path,
-) -> None:
+def test_recover_source_mode_requires_smoke_only_approval(tmp_path: Path) -> None:
     env = recover_env(tmp_path)
 
     result = run_script(RECOVER_SCRIPT, ["source"], env=env, cwd=tmp_path)
@@ -1569,7 +1685,7 @@ def test_recover_issuance_failure_source_mode_requires_smoke_only_approval(
     assert "rpo=smoke-only" in result.stdout
 
 
-def test_recover_issuance_failure_rejects_unknown_mode(tmp_path: Path) -> None:
+def test_recover_rejects_unknown_mode(tmp_path: Path) -> None:
     result = run_script(RECOVER_SCRIPT, ["bogus"], env=recover_env(tmp_path), cwd=tmp_path)
 
     assert result.returncode == 2

@@ -16,7 +16,7 @@ rollback — в
 | `Caddyfile.webaccess` | Append-only production site для системного Caddy (с managed-маркерами) |
 | `caddy_site.sh` | `prepare`/`activate`/`maintenance`/`rollback`/`check-production`: state machine, сохранённый production block и TLS mode, SHA-256 sidecars, validate-before-reload, atomic install с сохранением owner/mode |
 | `swap_source_db.sh` | Fail-closed swap `webaccess_rollback` → рабочая БД на source с prechecks и компенсацией неудачного второго rename |
-| `recover_issuance_failure.sh` | `stop`/`target`/`source`: fail-closed recovery после ACME/TLS issuance failure — marker, отсутствие managed block, остановленный gateway и проверенные dump/snapshot до DNS switch |
+| `recover_issuance_failure.sh` | `cleanup`/`target`/`source`: guarded recovery после ACME/TLS issuance failure — `cleanup` сначала стоп обоих gateway, затем `TLS_FAILURE=1 rollback` с накоплением rc; `target`/`source` проверяют marker, отсутствие managed block, остановленный gateway и dump/snapshot до DNS switch |
 | `rollforward_failure.sh` | Failure-ветка roll-forward: сам собирает Compose, возвращает Caddy в `maintenance` (или `rollback` при `state.tls_failed`) и останавливает gateway |
 | `compare_preflight_snapshot.sh` | Детерминированное сравнение preflight: schema+invariants всегда, exact logical diff только если source не менялся во время dump |
 | `wait_target_health.sh` | Bounded TLS/health wait под внешним `timeout 180`; non-zero = rollback Caddy, DNS/data не трогать |
@@ -202,9 +202,11 @@ deploy/hermes/caddy_site.sh check-production
 neighbours. Отдельного maintenance snippet больше нет: одно состояние — один
 production block. `rollback` удаляет только managed block из текущего файла
 (чужие routes остаются) и пишет `state.kind=baseline`. Повторный `rollback` без
-managed block — no-op. Если активация упала на issuance/TLS, вызывайте
-`TLS_FAILURE=1 deploy/hermes/caddy_site.sh rollback`: marker `state.tls_failed`
-запретит `maintenance` снова добавить HTTPS hostname и перезапустить ACME.
+managed block — no-op. Если активация упала на issuance/TLS, вызывайте guarded
+cleanup `deploy/hermes/recover_issuance_failure.sh cleanup`: он сначала
+останавливает оба gateway, затем выполняет `caddy_site.sh rollback` с
+`TLS_FAILURE=1`, а marker `state.tls_failed` запретит `maintenance` снова
+добавить HTTPS hostname и перезапустить ACME.
 
 ### Ожидание TLS/health
 
@@ -244,8 +246,7 @@ sha256sum -c "$TARGET_STATE/state.sha256"
 deploy/hermes/caddy_site.sh check-production
 timeout 180 deploy/hermes/wait_target_health.sh || {
   echo "STOP: TLS/health timeout; rolling back Caddy, DNS stays on the source";
-  TLS_FAILURE=1 deploy/hermes/caddy_site.sh rollback;
-  deploy/hermes/recover_issuance_failure.sh stop;
+  deploy/hermes/recover_issuance_failure.sh cleanup;
   exit 1;
 }
 ```
@@ -267,20 +268,20 @@ sha256sum -c /root/webaccess-migration/state.sha256
 deploy/hermes/caddy_site.sh check-production
 timeout 180 deploy/hermes/wait_target_health.sh || {
   echo "STOP: certificate/health timeout; rolling back Caddy and stopping the target gateway";
-  TLS_FAILURE=1 deploy/hermes/caddy_site.sh rollback;
-  deploy/hermes/recover_issuance_failure.sh stop;
+  deploy/hermes/recover_issuance_failure.sh cleanup;
   exit 1;
 }
 ```
 
 Bounded wait обязателен: без него ошибка ACME оставляет Caddy в бесконечном
-retry. После `TLS_FAILURE=1 rollback` **не вызывайте `maintenance`**: он бы снова
-добавил HTTPS hostname и перезапустил ACME. Держите managed block удалённым,
-остановите target gateway и переходите к fail-closed DNS/data recovery:
-`recover_issuance_failure.sh stop`, затем 6.2 без maintenance (freeze →
-snapshot → dump), `recover_issuance_failure.sh target`, reverse restore 6.3 и
-только после зелёного source — DNS switch. Если DNS ещё на source (сценарий A),
-switch не выполняется; в конце — `recover_issuance_failure.sh source`.
+retry. После сбоя **не вызывайте `maintenance`**: он бы снова добавил HTTPS
+hostname и перезапустил ACME. Выполните единый guarded cleanup
+`recover_issuance_failure.sh cleanup`: он сначала останавливает оба gateway,
+затем делает `TLS_FAILURE=1 rollback`, собирает rc и проверяет marker/block/
+остановку. Дальше 6.2 без maintenance (freeze → snapshot → dump),
+`recover_issuance_failure.sh target`, reverse restore 6.3 и только после
+зелёного source — DNS switch. Если DNS ещё на source (сценарий A), switch не
+выполняется; в конце — `recover_issuance_failure.sh source`.
 
 ### Maintenance 503 и rollback
 
