@@ -228,19 +228,30 @@ SQL
 
 ### 3.3 Preflight dump и restore с проверкой архива
 
+Source продолжает обслуживать writers, поэтому preflight snapshot и dump не
+атомарны. Сравнение сделано детерминированным: schema и абсолютные инварианты
+проверяются всегда, exact logical diff — только если source не изменился между
+двумя snapshot'ами. Final cutover (4.2–4.4) по-прежнему сравнивается exact,
+потому что source там уже quiesced.
+
 Дамп — секрет: каталог `0700`, файл `0600`, fixed absolute path. Сначала
-снимите read-only snapshot source (без query text, token hash и encrypted keys)
-и сохраните его на target рядом с dump:
+снимите read-only snapshot и schema source **до** dump:
 
 ```bash
 # host: operator workstation
 set -euo pipefail
+test -s deploy/hermes/sql/snapshot.sql
+test -s deploy/hermes/sql/snapshot_schema.sql
+test -s deploy/hermes/sql/snapshot_invariants.sql
 ssh code-factory "cd /srv/webaccess-ai && docker compose exec -T postgres sh -c 'exec psql -v ON_ERROR_STOP=1 -U \"\$POSTGRES_USER\" -d \"\$POSTGRES_DB\" -At -f -'" \
   < deploy/hermes/sql/snapshot.sql \
   | ssh hermes-orenda 'umask 077; cat > /root/webaccess-migration/source-preflight.snapshot'
+ssh code-factory "cd /srv/webaccess-ai && docker compose exec -T postgres sh -c 'exec psql -v ON_ERROR_STOP=1 -U \"\$POSTGRES_USER\" -d \"\$POSTGRES_DB\" -At -f -'" \
+  < deploy/hermes/sql/snapshot_schema.sql \
+  | ssh hermes-orenda 'umask 077; cat > /root/webaccess-migration/source-preflight.schema'
 ```
 
-Затем дамп:
+Затем dump:
 
 ```bash
 # host: operator workstation
@@ -253,6 +264,20 @@ ssh code-factory "cd /srv/webaccess-ai && docker compose exec -T postgres sh -c 
       chmod 0600 /root/webaccess-migration/preflight.dump; \
       sha256sum /root/webaccess-migration/preflight.dump > /root/webaccess-migration/preflight.dump.sha256; \
       chmod 0600 /root/webaccess-migration/preflight.dump.sha256'
+```
+
+Сразу после dump снимите **после**-snapshot и schema, чтобы обнаружить
+изменения source во время dump:
+
+```bash
+# host: operator workstation
+set -euo pipefail
+ssh code-factory "cd /srv/webaccess-ai && docker compose exec -T postgres sh -c 'exec psql -v ON_ERROR_STOP=1 -U \"\$POSTGRES_USER\" -d \"\$POSTGRES_DB\" -At -f -'" \
+  < deploy/hermes/sql/snapshot.sql \
+  | ssh hermes-orenda 'umask 077; cat > /root/webaccess-migration/source-preflight-after.snapshot'
+ssh code-factory "cd /srv/webaccess-ai && docker compose exec -T postgres sh -c 'exec psql -v ON_ERROR_STOP=1 -U \"\$POSTGRES_USER\" -d \"\$POSTGRES_DB\" -At -f -'" \
+  < deploy/hermes/sql/snapshot_schema.sql \
+  | ssh hermes-orenda 'umask 077; cat > /root/webaccess-migration/source-preflight-after.schema'
 ```
 
 Проверьте и восстановите (fail-fast, без частичных данных):
@@ -276,21 +301,42 @@ sha256sum -c "$PREFLIGHT_DUMP.sha256"
 
 `--single-transaction --exit-on-error` не оставляет частичных данных. При
 ошибке не повторяйте поверх: пересоздайте `webaccess_preflight` по 3.2 и
-восстановите заново. Сравните восстановленную БД с source snapshot:
+восстановите заново. Снимите snapshot, schema и инварианты restored БД:
 
 ```bash
 # host: hermes-orenda
+set -euo pipefail
 cd /srv/webaccess-ai
 COMPOSE=(docker compose --project-directory /srv/webaccess-ai \
   --project-name webaccess-ai-hermes \
   -f /srv/webaccess-ai/docker-compose.yml \
   -f /srv/webaccess-ai/deploy/hermes/docker-compose.hermes.yml)
+S=deploy/hermes/sql
 "${COMPOSE[@]}" --profile hermes exec -T postgres sh -c \
   'exec psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d webaccess_preflight -At -f -' \
-  < deploy/hermes/sql/snapshot.sql > /root/webaccess-migration/preflight.snapshot
-diff -u /root/webaccess-migration/source-preflight.snapshot \
-  /root/webaccess-migration/preflight.snapshot
+  <"$S/snapshot.sql" > /root/webaccess-migration/preflight.snapshot
+"${COMPOSE[@]}" --profile hermes exec -T postgres sh -c \
+  'exec psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d webaccess_preflight -At -f -' \
+  <"$S/snapshot_schema.sql" > /root/webaccess-migration/preflight.schema
+"${COMPOSE[@]}" --profile hermes exec -T postgres sh -c \
+  'exec psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d webaccess_preflight -At -f -' \
+  <"$S/snapshot_invariants.sql" > /root/webaccess-migration/preflight.invariants
+deploy/hermes/compare_preflight_snapshot.sh \
+  --before /root/webaccess-migration/source-preflight.snapshot \
+  --after /root/webaccess-migration/source-preflight-after.snapshot \
+  --restored /root/webaccess-migration/preflight.snapshot \
+  --schema-before /root/webaccess-migration/source-preflight.schema \
+  --schema-after /root/webaccess-migration/source-preflight-after.schema \
+  --schema-restored /root/webaccess-migration/preflight.schema \
+  --invariants /root/webaccess-migration/preflight.invariants
 ```
+
+Скрипт всегда требует совпадения schema source до/после и restored schema, а
+также инвариантов (`alembic_version=0005`, отсутствие orphans/пустых key mask).
+Exact logical diff он выполняет только при `before == after`; иначе печатает
+`schema+invariants` и не выдаёт расхождения живого source за ошибку restore.
+Если source schema изменилась во время dump — дождитесь стабильной схемы и
+повторите preflight.
 
 Один раз выполните миграции и проверки:
 
@@ -305,8 +351,25 @@ COMPOSE=(docker compose --project-directory /srv/webaccess-ai \
   uv run --no-dev alembic upgrade head
 ```
 
-После миграции snapshot preflight должен остаться без diff, а
-`alembic_version` — `0005`. Любое расхождение — блокер.
+Preflight БД не принимает writers, поэтому после миграции повторный snapshot
+обязан совпасть с restored snapshot точным `diff`:
+
+```bash
+# host: hermes-orenda
+cd /srv/webaccess-ai
+COMPOSE=(docker compose --project-directory /srv/webaccess-ai \
+  --project-name webaccess-ai-hermes \
+  -f /srv/webaccess-ai/docker-compose.yml \
+  -f /srv/webaccess-ai/deploy/hermes/docker-compose.hermes.yml)
+"${COMPOSE[@]}" --profile hermes exec -T postgres sh -c \
+  'exec psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d webaccess_preflight -At -f -' \
+  < deploy/hermes/sql/snapshot.sql > /root/webaccess-migration/preflight-after-migration.snapshot
+diff -u /root/webaccess-migration/preflight.snapshot \
+  /root/webaccess-migration/preflight-after-migration.snapshot
+```
+
+`diff` должен быть пустым, `alembic_version` — `0005`. Любое расхождение —
+блокер.
 
 ### 3.4 Preflight gateway и явная проверка preflight writers
 
@@ -661,30 +724,39 @@ loopback smoke не зелёный.
 ### 4.6 Caddy и DNS: два сценария
 
 Активация и rollback выполняются только через `deploy/hermes/caddy_site.sh`:
-он строит candidate append-only, проверяет записанные SHA-256 через
-`sha256sum -c`, валидирует Caddy до reload, устанавливает файл атомарно с
-сохранением owner/mode и фиксирует state (`state.sha256` + `state.kind`).
+`prepare` сохраняет baseline, production managed block (`Caddyfile.production`)
+и TLS mode (`state.tls` = `acme|custom`); скрипт строит candidate append-only,
+проверяет записанные SHA-256 через `sha256sum -c`, валидирует Caddy до reload,
+устанавливает файл атомарно с сохранением owner/mode и фиксирует state
+(`state.sha256` + `state.kind`). `maintenance` и повторная активация используют
+именно сохранённый production block, поэтому custom TLS не теряется.
+
+Перед активацией, в том числе из maintenance, проверьте сохранённое
+состояние:
+
+```bash
+# host: hermes-orenda
+cd /srv/webaccess-ai
+deploy/hermes/caddy_site.sh check-production
+sha256sum -c /root/webaccess-migration/state.sha256
+cat /root/webaccess-migration/state.kind   # activated или maintenance
+cat /root/webaccess-migration/state.tls    # acme или custom
+```
 
 Ожидание TLS/health вынесено в `deploy/hermes/wait_target_health.sh` и всегда
 запускается под внешним `timeout 180`. Не начинайте DNS switch или data
-recovery, если Caddy state не достигнут:
-
-```bash
-sha256sum -c /root/webaccess-migration/state.sha256
-cat /root/webaccess-migration/state.kind   # ожидается activated
-```
+recovery, если Caddy state не достигнут.
 
 #### Сценарий A — DNS-01 или заранее подготовленный сертификат
 
-Ранний health 200 на `:8000` невозможен, пока production gateway не запущен;
-кроме того, preflight gateway слушает `:8001`. Поэтому схема такая: сначала
-4.5 (gateway на `:8000`), затем активация Caddy, затем bounded wait на
-сертификат и health 200 по production SNI через `--resolve` — и только потом
-DNS switch.
+Сертификат уже выпущен (или задан вручную), поэтому ранний health 200 на
+`:8000` возможен сразу после запуска gateway: сначала 4.5 (gateway на `:8000`),
+затем активация Caddy, затем bounded wait на health 200 по production SNI через
+`--resolve` — и только потом DNS switch.
 
-Если нужен DNS-01 или локальный сертификат, подготовьте **некоммитимую** копию
-snippet с `tls` внутри managed block (`$STATE_DIR/Caddyfile.webaccess.dns01`,
-mode `0600`); credentials/private keys в репозиторий не попадают.
+Подготовьте **некоммитимую** копию snippet с `tls` внутри managed block
+(`$STATE_DIR/Caddyfile.webaccess.dns01`, mode `0600`); credentials/private keys
+в репозиторий не попадают.
 
 ```bash
 # host: hermes-orenda
@@ -694,12 +766,20 @@ TARGET_STATE=/root/webaccess-migration
 SNIPPET="$TARGET_STATE/Caddyfile.webaccess.dns01" deploy/hermes/caddy_site.sh prepare
 test -s "$TARGET_STATE/Caddyfile.candidate"
 sha256sum -c "$TARGET_STATE/Caddyfile.candidate.sha256"
+sha256sum -c "$TARGET_STATE/Caddyfile.production.sha256"
+test "$(cat "$TARGET_STATE/state.tls")" = custom
 deploy/hermes/caddy_site.sh activate
+deploy/hermes/caddy_site.sh check-production
 sha256sum -c "$TARGET_STATE/state.sha256"
 test "$(cat "$TARGET_STATE/state.kind")" = activated
 timeout 180 deploy/hermes/wait_target_health.sh || {
-  echo "STOP: TLS/health timeout; rolling back Caddy, DNS and data untouched";
-  deploy/hermes/caddy_site.sh rollback;
+  echo "STOP: TLS/health timeout; managed block removed, gateway stopped, DNS/data untouched";
+  TLS_FAILURE=1 deploy/hermes/caddy_site.sh rollback;
+  COMPOSE=(docker compose --project-directory /srv/webaccess-ai \
+    --project-name webaccess-ai-hermes \
+    -f /srv/webaccess-ai/docker-compose.yml \
+    -f /srv/webaccess-ai/deploy/hermes/docker-compose.hermes.yml)
+  "${COMPOSE[@]}" --profile hermes --profile production stop gateway
   exit 1;
 }
 echo "target TLS and gateway are green before DNS switch"
@@ -720,6 +800,8 @@ cd /srv/webaccess-ai
 deploy/hermes/caddy_site.sh prepare
 test -s /root/webaccess-migration/Caddyfile.candidate
 sha256sum -c /root/webaccess-migration/Caddyfile.candidate.sha256
+sha256sum -c /root/webaccess-migration/Caddyfile.production.sha256
+test "$(cat /root/webaccess-migration/state.tls)" = acme
 ```
 
 ```bash
@@ -737,17 +819,35 @@ done
 set -euo pipefail
 cd /srv/webaccess-ai
 deploy/hermes/caddy_site.sh activate
+deploy/hermes/caddy_site.sh check-production
 sha256sum -c /root/webaccess-migration/state.sha256
 test "$(cat /root/webaccess-migration/state.kind)" = activated
 timeout 180 deploy/hermes/wait_target_health.sh || {
-  echo "STOP: certificate/health timeout; rolling back Caddy";
-  deploy/hermes/caddy_site.sh rollback;
+  echo "STOP: certificate/health timeout; removing managed block and stopping the gateway";
+  TLS_FAILURE=1 deploy/hermes/caddy_site.sh rollback;
+  COMPOSE=(docker compose --project-directory /srv/webaccess-ai \
+    --project-name webaccess-ai-hermes \
+    -f /srv/webaccess-ai/docker-compose.yml \
+    -f /srv/webaccess-ai/deploy/hermes/docker-compose.hermes.yml)
+  "${COMPOSE[@]}" --profile hermes --profile production stop gateway
+  "${COMPOSE[@]}" --profile hermes --profile preflight stop gateway-preflight
   exit 1;
 }
 ```
 
-При timeout/ошибке сертификата — немедленно `caddy_site.sh rollback`, затем
-DNS и data rollback по разделу 6. Не оставляйте Caddy в retry.
+`TLS_FAILURE=1 rollback` записывает `state.tls_failed`. **Не вызывайте
+`maintenance` после issuance failure**: он снова добавит HTTPS hostname и
+запустит ACME. Managed block остаётся удалённым, target gateway остановлен.
+Дальше fail-closed recovery:
+
+1. Владелец возвращает A-запись на source; дождитесь resolver'ов из раздела
+   «Проверка DNS» с учётом TTL.
+2. Source не запускайте, пока по 6.1 не решено, что делать с target-записями.
+3. Если target успел записать данные — выполните reverse restore 6.2–6.3,
+   пропустив maintenance-шаг 6.2 (target gateway уже остановлен), затем 6.4
+   без target vhost. Если записей не было — истощение target DB фиксируется в
+   migration record, source запускается по 6.6 только с явным
+   `RPO_MODE=smoke-only`.
 
 #### Проверка DNS
 
@@ -756,7 +856,8 @@ DNS и data rollback по разделу 6. Не оставляйте Caddy в r
 for resolver in 1.1.1.1 8.8.8.8 9.9.9.9; do
   dig +noall +answer "@$resolver" A search-ai-1859.duckdns.org
 done
-curl -fsS https://search-ai-1859.duckdns.org/healthz
+status="$(curl -sS -o /dev/null -w '%{http_code}' https://search-ai-1859.duckdns.org/healthz)"
+test "$status" = 200 || { echo "STOP: public healthz is $status, expected 200"; exit 1; }
 ```
 
 Имя уже переключали преждевременно: stale-кэши возможны до TTL. Не объявляйте
@@ -870,16 +971,27 @@ switch.
 # host: hermes-orenda
 set -euo pipefail
 cd /srv/webaccess-ai
+test -s /root/webaccess-migration/Caddyfile.production
+test -s /root/webaccess-migration/state.tls
+test ! -e /root/webaccess-migration/state.tls_failed || {
+  echo "STOP: TLS/issuance failure recorded; keep the managed block removed and recover DNS/data per 4.6";
+  exit 1;
+}
+deploy/hermes/caddy_site.sh check-production
 deploy/hermes/caddy_site.sh maintenance
 test "$(cat /root/webaccess-migration/state.kind)" = maintenance
-curl -fsS -o /dev/null -w '%{http_code}\n' \
+status="$(curl -sS -o /dev/null -w '%{http_code}' \
   --resolve search-ai-1859.duckdns.org:443:185.250.181.70 \
-  https://search-ai-1859.duckdns.org/healthz || true
+  https://search-ai-1859.duckdns.org/healthz)"
+test "$status" = 503 || { echo "STOP: maintenance healthz is $status, expected 503"; exit 1; }
 ```
 
-Ожидается `503`. Если maintenance построить нельзя, не кладите старый baseline
-поверх чужого файла: снимите diff и удалите только managed block через
-`deploy/hermes/caddy_site.sh rollback`, затем повторите `maintenance`.
+`maintenance` разрешён только когда production block уже обслуживался
+(сертификат получен) или задан custom TLS. После issuance failure вызывать его
+нельзя: `state.tls_failed` блокирует добавление hostname. Если maintenance
+построить нельзя, не кладите старый baseline поверх чужого файла: снимите diff и
+удалите только managed block через `deploy/hermes/caddy_site.sh rollback`, затем
+повторите `maintenance` после устранения причины.
 
 ```bash
 # host: hermes-orenda
@@ -947,12 +1059,31 @@ chmod 0600 "$ROLLBACK_DUMP.sha256"
 
 DNS остаётся на target до конца этого раздела. Source не принимает внешний
 трафик, поэтому restore в отдельную `webaccess_rollback` безопасен и не
-конкурирует с клиентами. Передача dump и snapshot:
+конкурирует с клиентами.
+
+Сначала проверьте входные файлы **локально на operator workstation** (rehearsal
+и реальное окно используют одни и те же проверки):
+
+```bash
+# host: operator workstation
+set -euo pipefail
+test -s deploy/hermes/sql/snapshot.sql
+test -s deploy/hermes/swap_source_db.sh
+bash -n deploy/hermes/swap_source_db.sh
+SNAPSHOT_SQL_HASH="$(sha256sum deploy/hermes/sql/snapshot.sql | awk '{print $1}')"
+SWAP_SCRIPT_HASH="$(sha256sum deploy/hermes/swap_source_db.sh | awk '{print $1}')"
+```
+
+Передача dump, target snapshot и **SQL вместе со swap-скриптом** в
+`/root/webaccess-rollback` (`0700`/`0600`). SQL передаётся файлом, а не
+угадывается на source: в source deployment нет `deploy/hermes/sql`.
 
 ```bash
 # host: operator workstation
 set -euo pipefail
 TARGET_HASH="$(ssh hermes-orenda 'sha256sum /root/webaccess-migration/rollback.dump' | awk '{print $1}')"
+TARGET_SNAPSHOT_HASH="$(ssh hermes-orenda 'sha256sum /root/webaccess-migration/target-pre-rollback.snapshot' | awk '{print $1}')"
+
 ssh hermes-orenda 'cat /root/webaccess-migration/rollback.dump' \
   | ssh code-factory 'umask 077; install -d -m 0700 /root/webaccess-rollback; \
       cat > /root/webaccess-rollback/rollback.dump; \
@@ -961,11 +1092,39 @@ ssh hermes-orenda 'cat /root/webaccess-migration/target-pre-rollback.snapshot' \
   | ssh code-factory 'umask 077; install -d -m 0700 /root/webaccess-rollback; \
       cat > /root/webaccess-rollback/target-pre-rollback.snapshot; \
       chmod 0600 /root/webaccess-rollback/target-pre-rollback.snapshot'
+ssh code-factory 'umask 077; install -d -m 0700 /root/webaccess-rollback; \
+    cat > /root/webaccess-rollback/snapshot.sql; chmod 0600 /root/webaccess-rollback/snapshot.sql' \
+  < deploy/hermes/sql/snapshot.sql
+ssh code-factory 'umask 077; install -d -m 0700 /root/webaccess-rollback; \
+    cat > /root/webaccess-rollback/swap_source_db.sh; chmod 0600 /root/webaccess-rollback/swap_source_db.sh' \
+  < deploy/hermes/swap_source_db.sh
+
+ssh code-factory 'set -euo pipefail
+  test -s /root/webaccess-rollback/rollback.dump
+  test -s /root/webaccess-rollback/target-pre-rollback.snapshot
+  test -s /root/webaccess-rollback/snapshot.sql
+  test -s /root/webaccess-rollback/swap_source_db.sh
+  bash -n /root/webaccess-rollback/swap_source_db.sh
+  sha256sum /root/webaccess-rollback/rollback.dump \
+            /root/webaccess-rollback/target-pre-rollback.snapshot \
+            /root/webaccess-rollback/snapshot.sql \
+            /root/webaccess-rollback/swap_source_db.sh > /root/webaccess-rollback/inputs.sha256
+  chmod 0600 /root/webaccess-rollback/inputs.sha256
+  sha256sum -c /root/webaccess-rollback/inputs.sha256'
+
 SOURCE_HASH="$(ssh code-factory 'sha256sum /root/webaccess-rollback/rollback.dump' | awk '{print $1}')"
+SOURCE_SNAPSHOT_HASH="$(ssh code-factory 'sha256sum /root/webaccess-rollback/target-pre-rollback.snapshot' | awk '{print $1}')"
+SOURCE_SNAPSHOT_SQL_HASH="$(ssh code-factory 'sha256sum /root/webaccess-rollback/snapshot.sql' | awk '{print $1}')"
+SOURCE_SWAP_SCRIPT_HASH="$(ssh code-factory 'sha256sum /root/webaccess-rollback/swap_source_db.sh' | awk '{print $1}')"
 test "$TARGET_HASH" = "$SOURCE_HASH" || { echo "STOP: rollback dump hash mismatch"; exit 1; }
+test "$TARGET_SNAPSHOT_HASH" = "$SOURCE_SNAPSHOT_HASH" || { echo "STOP: target snapshot hash mismatch"; exit 1; }
+test "$SNAPSHOT_SQL_HASH" = "$SOURCE_SNAPSHOT_SQL_HASH" || { echo "STOP: snapshot.sql hash mismatch"; exit 1; }
+test "$SWAP_SCRIPT_HASH" = "$SOURCE_SWAP_SCRIPT_HASH" || { echo "STOP: swap_source_db.sh hash mismatch"; exit 1; }
 ```
 
 Сравниваются только hash-поля: пути в `sha256sum` на двух хостах разные.
+Все дальнейшие команды на source используют абсолютный
+`/root/webaccess-rollback/snapshot.sql`.
 
 ```bash
 # host: code-factory
@@ -973,6 +1132,7 @@ set -euo pipefail
 cd /srv/webaccess-ai
 ROLLBACK_DUMP=/root/webaccess-rollback/rollback.dump
 test -s "$ROLLBACK_DUMP"
+sha256sum -c /root/webaccess-rollback/inputs.sha256
 docker compose exec -T postgres pg_restore -l <"$ROLLBACK_DUMP" >/dev/null
 docker compose exec -T postgres sh -s <<'SQL'
 psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d postgres \
@@ -992,7 +1152,7 @@ set -euo pipefail
 cd /srv/webaccess-ai
 docker compose exec -T postgres sh -c \
   'exec psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d webaccess_rollback -At -f -' \
-  < deploy/hermes/sql/snapshot.sql > /root/webaccess-rollback/restored.snapshot
+  < /root/webaccess-rollback/snapshot.sql > /root/webaccess-rollback/restored.snapshot
 diff -u /root/webaccess-rollback/target-pre-rollback.snapshot \
   /root/webaccess-rollback/restored.snapshot
 ```
@@ -1001,24 +1161,24 @@ diff -u /root/webaccess-rollback/target-pre-rollback.snapshot \
 api_keys (mask/status/exhausted_until), agent_tokens и usage_log counts. Любое
 расхождение — стоп до swap БД.
 
-Замените рабочую БД только после успешного сравнения:
+Замените рабочую БД только после успешного сравнения. Скрипт под `set -e`
+проверяет контейнер, existence обеих БД, отсутствие конфликтующего
+`gateway_pre_rollback` и sessions. Non-idle sessions — стоп; только plain
+`idle` завершаются и перепроверяются. Второй rename при ошибке немедленно
+компенсируется обратным rename, source не запускается:
 
 ```bash
 # host: code-factory
 set -euo pipefail
-cd /srv/webaccess-ai
-docker compose exec -T postgres sh -s <<'SQL'
-psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d postgres -c \
-  "select pg_terminate_backend(pid) from pg_stat_activity
-   where datname = '$POSTGRES_DB' and pid <> pg_backend_pid() and state = 'idle';"
-psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d postgres -c \
-  "ALTER DATABASE \"$POSTGRES_DB\" RENAME TO gateway_pre_rollback;"
-psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d postgres -c \
-  "ALTER DATABASE webaccess_rollback RENAME TO \"$POSTGRES_DB\";"
-SQL
+WAI_ROOT=/srv/webaccess-ai bash /root/webaccess-rollback/swap_source_db.sh
 ```
 
-Проверьте рабочую БД и поднимите source, не трогая DNS:
+При любом non-zero (включая failure второго rename) source gateway, Crawl4AI и
+timers остаются остановленными. Проверьте фактическое состояние БД, не
+запускайте source и разберите `gateway_pre_rollback` вручную.
+
+Только после успешного swap проверьте рабочую БД и поднимите source, не трогая
+DNS:
 
 ```bash
 # host: code-factory
@@ -1080,13 +1240,110 @@ quota зафиксирована (она необратима).
 
 ### 6.5 Roll-forward (если reverse restore нерепетирован/несовместим)
 
-- Оставьте DNS на target и target gateway запущенным; maintenance 503 уберите
-  только после решения roll-forward.
-- Не восстанавливайте старую source DB поверх target-записей.
-- Зафиксируйте в migration record, какие target-записи сохраняются и какой RPO
-  принят; source остаётся остановленным.
-- Если позже понадобится reverse restore, он выполняется только по 6.3 после
-  отдельной репетиции.
+Roll-forward означает, что target остаётся production, source не
+восстанавливается, а target-записи сохраняются. DNS остаётся на target; target
+находится в maintenance после 6.2, gateway остановлен. Не начинайте
+roll-forward, пока не зафиксированы RPO и сохраняемые target-записи.
+
+#### 6.5.1 Source закрыт, target ещё в maintenance
+
+```bash
+# host: code-factory
+set -euo pipefail
+cd /srv/webaccess-ai
+if docker compose ps --status running --services | grep -Eq '^(gateway|crawl4ai)$'; then
+  echo "STOP: source writer is running; stop gateway/crawl4ai and restore source 503 first"
+  exit 1
+fi
+for timer in webaccess-crawl4ai-warmup.timer webaccess-crawl4ai-restart.timer; do
+  systemctl is-active --quiet "$timer" && { echo "STOP: $timer active"; exit 1; }
+done
+echo "source gateway/writers stopped and timers inactive"
+```
+
+Source ingress обязан оставаться закрытым (503 из 4.1.1):
+
+```bash
+# host: operator workstation
+status="$(curl -sS -o /dev/null -w '%{http_code}' \
+  --resolve search-ai-1859.duckdns.org:443:185.221.23.231 \
+  https://search-ai-1859.duckdns.org/healthz)"
+test "$status" = 503 || { echo "STOP: source ingress is $status, expected 503"; exit 1; }
+```
+
+Если source случайно уже запущен, сначала остановите его и верните maintenance
+503 по 4.1.1. Не активируйте target, пока source может писать в старую БД.
+
+#### 6.5.2 Запуск target gateway под maintenance
+
+Maintenance 503 продолжает отвечать, пока gateway поднимается:
+
+```bash
+# host: hermes-orenda
+set -euo pipefail
+cd /srv/webaccess-ai
+test "$(cat /root/webaccess-migration/state.kind)" = maintenance
+COMPOSE=(docker compose --project-directory /srv/webaccess-ai \
+  --project-name webaccess-ai-hermes \
+  -f /srv/webaccess-ai/docker-compose.yml \
+  -f /srv/webaccess-ai/deploy/hermes/docker-compose.hermes.yml)
+"${COMPOSE[@]}" --profile hermes --profile production up -d gateway
+curl -fsS http://127.0.0.1:8000/healthz
+```
+
+Если loopback health не зелёный — не активируйте production block:
+`maintenance` уже стоит, gateway можно разбирать без влияния на DNS.
+
+#### 6.5.3 Активация production block и проверки
+
+```bash
+# host: hermes-orenda
+set -euo pipefail
+cd /srv/webaccess-ai
+deploy/hermes/caddy_site.sh check-production
+sha256sum -c /root/webaccess-migration/Caddyfile.production.sha256
+# Сценарий A: custom TLS обязан сохраниться; mismatch — блокер.
+test "$(cat /root/webaccess-migration/state.tls)" = custom || {
+  echo "STOP: roll-forward expected custom TLS; refusing to activate";
+  exit 1;
+}
+deploy/hermes/caddy_site.sh activate
+deploy/hermes/caddy_site.sh check-production
+sha256sum -c /root/webaccess-migration/state.sha256
+test "$(cat /root/webaccess-migration/state.kind)" = activated
+timeout 180 deploy/hermes/wait_target_health.sh || {
+  echo "STOP: TLS/health failed; returning target to maintenance 503 and stopping gateway";
+  deploy/hermes/caddy_site.sh rollback
+  "${COMPOSE[@]}" --profile hermes --profile production stop gateway
+  deploy/hermes/caddy_site.sh maintenance
+  echo "if source is running, stop it and restore source 503 per 6.5.1 before retrying";
+  exit 1;
+}
+```
+
+Сертификат к этому моменту уже был выпущен (site был activated до 6.2),
+поэтому возврат в `maintenance` не запускает новый ACME. Если health упал во
+время первой активации до выпуска сертификата, используйте путь issuance
+failure из 4.6, а не `maintenance`. Если source уже запущен — сначала
+остановите его и верните source 503 по 6.5.1, затем повторите 6.5.2.
+
+Для сценария B строку `test ... = custom` замените на `= acme`. Для сценария A
+`check-production` и сравнение `state.tls` блокируют roll-forward при любом
+mismatch сохранённого production block или TLS mode.
+
+Проверьте TLS/state и чужие Orenda/Hermes routes из migration record:
+
+```bash
+# host: operator workstation
+for resolver in 1.1.1.1 8.8.8.8 9.9.9.9; do
+  dig +noall +answer "@$resolver" A search-ai-1859.duckdns.org
+done
+status="$(curl -sS -o /dev/null -w '%{http_code}' https://search-ai-1859.duckdns.org/healthz)"
+test "$status" = 200 || { echo "STOP: public healthz is $status"; exit 1; }
+```
+
+Все resolver'ы должны отдавать `185.250.181.70`; DNS остаётся на target. Затем
+выполните 4.7 и включите target timers по разделу 5.
 
 ### 6.6 Rollback до DNS switch
 

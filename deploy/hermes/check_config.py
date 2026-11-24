@@ -37,7 +37,6 @@ ROOT = Path(__file__).resolve().parents[2]
 BASE_COMPOSE = ROOT / "docker-compose.yml"
 TARGET_COMPOSE = ROOT / "deploy" / "hermes" / "docker-compose.hermes.yml"
 CADDY_SNIPPET = ROOT / "deploy" / "hermes" / "Caddyfile.webaccess"
-MAINTENANCE_SNIPPET = ROOT / "deploy" / "hermes" / "Caddyfile.webaccess.maintenance"
 
 POSTGRES_DIGEST = "sha256:0cefaabd882e42bcb2a2f3dc56d3ce4770560ba62fd7f197f1a2e008fd5731ab"
 SEARXNG_DIGEST = "sha256:64936ab0847aae6494d37edf688ce792b262e8467d48ad844c0bf3f899a45249"
@@ -248,7 +247,7 @@ def check_compose() -> None:
     print("compose: OK (hermes, production, preflight)")
 
 
-def check_snippet_shape(path, *, proxy: bool, maintenance: bool) -> None:
+def check_snippet_shape(path, *, proxy: bool) -> None:
     require(path.is_file(), f"missing {path}")
     text = path.read_text(encoding="utf-8")
     require(text.count("{") == text.count("}"), f"{path.name} has unbalanced braces")
@@ -266,11 +265,6 @@ def check_snippet_shape(path, *, proxy: bool, maintenance: bool) -> None:
             "127.0.0.1:8000" in text,
             f"{path.name} does not proxy to the loopback gateway",
         )
-    if maintenance:
-        require(
-            'respond "maintenance" 503' in text,
-            f"{path.name} does not return a controlled 503",
-        )
     directives = [
         line.strip()
         for line in text.splitlines()
@@ -287,27 +281,25 @@ def check_snippet_shape(path, *, proxy: bool, maintenance: bool) -> None:
 
 
 def check_caddy() -> bool:
-    check_snippet_shape(CADDY_SNIPPET, proxy=True, maintenance=False)
-    check_snippet_shape(MAINTENANCE_SNIPPET, proxy=False, maintenance=True)
+    check_snippet_shape(CADDY_SNIPPET, proxy=True)
 
     if shutil.which("caddy"):
-        for snippet in (CADDY_SNIPPET, MAINTENANCE_SNIPPET):
-            result = subprocess.run(
-                [
-                    "caddy",
-                    "validate",
-                    "--config",
-                    str(snippet),
-                    "--adapter",
-                    "caddyfile",
-                ],
-                text=True,
-                capture_output=True,
+        result = subprocess.run(
+            [
+                "caddy",
+                "validate",
+                "--config",
+                str(CADDY_SNIPPET),
+                "--adapter",
+                "caddyfile",
+            ],
+            text=True,
+            capture_output=True,
+        )
+        if result.returncode != 0:
+            raise CheckError(
+                f"caddy validate failed for {CADDY_SNIPPET.name}: {result.stderr.strip()}"
             )
-            if result.returncode != 0:
-                raise CheckError(
-                    f"caddy validate failed for {snippet.name}: {result.stderr.strip()}"
-                )
         print("caddy: OK (local binary)")
         return True
 

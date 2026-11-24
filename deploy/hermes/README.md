@@ -14,10 +14,13 @@ rollback — в
 |---|---|
 | `docker-compose.hermes.yml` | Compose override: без встроенного Caddy, gateway только на loopback, pinned-образы, изолированные имена, лимиты |
 | `Caddyfile.webaccess` | Append-only production site для системного Caddy (с managed-маркерами) |
-| `Caddyfile.webaccess.maintenance` | Тот же site, но с контролируемым `503` на время DNS/data rollback |
-| `caddy_site.sh` | `prepare`/`activate`/`maintenance`/`rollback`: state machine, SHA-256 sidecars, validate-before-reload, atomic install с сохранением owner/mode |
+| `caddy_site.sh` | `prepare`/`activate`/`maintenance`/`rollback`/`check-production`: state machine, сохранённый production block и TLS mode, SHA-256 sidecars, validate-before-reload, atomic install с сохранением owner/mode |
+| `swap_source_db.sh` | Fail-closed swap `webaccess_rollback` → рабочая БД на source с prechecks и компенсацией неудачного второго rename |
+| `compare_preflight_snapshot.sh` | Детерминированное сравнение preflight: schema+invariants всегда, exact logical diff только если source не менялся во время dump |
 | `wait_target_health.sh` | Bounded TLS/health wait под внешним `timeout 180`; non-zero = rollback Caddy, DNS/data не трогать |
 | `sql/snapshot.sql` | Read-only snapshot providers/api_keys/agent_tokens/usage_log/alembic без query text и секретов |
+| `sql/snapshot_schema.sql` | Read-only schema snapshot (tables/columns/indexes/constraints/sequences/alembic) для preflight |
+| `sql/snapshot_invariants.sql` | Абсолютные инварианты restored БД: версия, orphans, пустые key mask, duplicate provider type |
 | `check_config.py` | Проверяет все целевые profiles и (если доступно) синтаксис Caddy |
 | `check_dns_source.sh` | Read-only gate: production-имя всё ещё указывает на source; multi-resolver, обязательный `dig` |
 | `check_images.sh` | Read-only gate: image ID на target совпадают с аудитом source |
@@ -162,17 +165,21 @@ test -s /root/webaccess-migration/Caddyfile.candidate
 sha256sum -c /root/webaccess-migration/Caddyfile.candidate.sha256
 ```
 
-`prepare` сохраняет baseline (mode `0600`), строит candidate и пишет `*.sha256`
-в обычном формате `sha256sum`, поэтому документированная проверка работает
-буквально. Если baseline уже есть, текущий Caddyfile обязан совпадать с ним;
-иначе abort и новый prepare после review.
+`prepare` сохраняет baseline (mode `0600`), production managed block в
+`Caddyfile.production` с sidecar, TLS mode в `state.tls` (`acme|custom`), строит
+candidate и пишет `*.sha256` в обычном формате `sha256sum`, поэтому
+документированная проверка работает буквально. Если baseline уже есть, текущий
+Caddyfile обязан совпадать с ним; иначе abort и новый prepare после review.
+`prepare` также снимает marker `state.tls_failed` — это явный старт новой
+TLS-попытки.
 
 Дальше `activate`:
 
 - из baseline устанавливает подготовленный candidate;
-- из `maintenance` пересобирает production block из актуального live-файла,
-  сохраняя чужие routes;
-- из `activated` ничего не меняет.
+- из `maintenance` пересобирает production block из сохранённого
+  `Caddyfile.production`, сохраняя custom TLS и чужие routes;
+- из `activated` ничего не меняет;
+- при наличии `state.tls_failed` отказывается возвращать hostname.
 
 После успешного reload пишутся `state.sha256` и `state.kind`
 (`baseline|activated|maintenance`). Дрейф относительно `state.sha256` не
@@ -181,12 +188,21 @@ sha256sum -c /root/webaccess-migration/Caddyfile.candidate.sha256
 ```bash
 sha256sum -c /root/webaccess-migration/state.sha256
 cat /root/webaccess-migration/state.kind
+deploy/hermes/caddy_site.sh check-production
 ```
 
-`maintenance` строит контролируемый `503` из актуального файла и сохраняет live
-neighbours. `rollback` удаляет только managed block из текущего файла (чужие
-routes остаются) и пишет `state.kind=baseline`. Повторный `rollback` без
-managed block — no-op.
+`check-production` сверяет `Caddyfile.production` с sidecar, `state.tls` с
+фактическим TLS mode и (в состоянии `activated`) установленный managed block с
+сохранённым production block. Любое расхождение — блокер для roll-forward.
+
+`maintenance` строит контролируемый `503` из сохранённого production block,
+переносит его `tls`-директивы (DNS-01/manual certificate) и сохраняет live
+neighbours. Отдельного maintenance snippet больше нет: одно состояние — один
+production block. `rollback` удаляет только managed block из текущего файла
+(чужие routes остаются) и пишет `state.kind=baseline`. Повторный `rollback` без
+managed block — no-op. Если активация упала на issuance/TLS, вызывайте
+`TLS_FAILURE=1 deploy/hermes/caddy_site.sh rollback`: marker `state.tls_failed`
+запретит `maintenance` снова добавить HTTPS hostname и перезапустить ACME.
 
 ### Ожидание TLS/health
 
@@ -219,11 +235,14 @@ TARGET_STATE=/root/webaccess-migration
 SNIPPET="$TARGET_STATE/Caddyfile.webaccess.dns01" deploy/hermes/caddy_site.sh prepare
 test -s "$TARGET_STATE/Caddyfile.candidate"
 sha256sum -c "$TARGET_STATE/Caddyfile.candidate.sha256"
+sha256sum -c "$TARGET_STATE/Caddyfile.production.sha256"
+test "$(cat "$TARGET_STATE/state.tls")" = custom
 deploy/hermes/caddy_site.sh activate
 sha256sum -c "$TARGET_STATE/state.sha256"
+deploy/hermes/caddy_site.sh check-production
 timeout 180 deploy/hermes/wait_target_health.sh || {
   echo "STOP: TLS/health timeout; rolling back Caddy";
-  deploy/hermes/caddy_site.sh rollback;
+  TLS_FAILURE=1 deploy/hermes/caddy_site.sh rollback;
   exit 1;
 }
 ```
@@ -242,33 +261,38 @@ set -euo pipefail
 cd /srv/webaccess-ai
 deploy/hermes/caddy_site.sh activate
 sha256sum -c /root/webaccess-migration/state.sha256
+deploy/hermes/caddy_site.sh check-production
 timeout 180 deploy/hermes/wait_target_health.sh || {
-  echo "STOP: certificate/health timeout; rolling back Caddy";
-  deploy/hermes/caddy_site.sh rollback;
+  echo "STOP: certificate/health timeout; rolling back Caddy and stopping the target gateway";
+  TLS_FAILURE=1 deploy/hermes/caddy_site.sh rollback;
   exit 1;
 }
 ```
 
 Bounded wait обязателен: без него ошибка ACME оставляет Caddy в бесконечном
-retry.
+retry. После `TLS_FAILURE=1 rollback` **не вызывайте `maintenance`**: он бы снова
+добавил HTTPS hostname и перезапустил ACME. Держите managed block удалённым,
+остановите target gateway и переходите к fail-closed DNS/data recovery.
 
 ### Maintenance 503 и rollback
 
-`maintenance` подставляет в managed block ответ `503` и сохраняет чужие
-маршруты. Используйте его при data rollback: stale DNS-клиенты не должны попасть
-на target gateway.
+`maintenance` переносит сохранённый production block в `503`, сохраняя TLS
+(dns-01/manual) и чужие маршруты. Используйте его при data rollback, только
+если сертификат уже получен (сценарий A или успешная активация): stale
+DNS-клиенты не должны попасть на target gateway.
 
 ```bash
 # host: hermes-orenda
 cd /srv/webaccess-ai
+deploy/hermes/caddy_site.sh check-production
 deploy/hermes/caddy_site.sh maintenance
 ```
 
 Последовательность maintenance/rollback проверяется fixture-тестами:
 `activated→maintenance→activated`, `activated→rollback→maintenance`,
-maintenance при neighbour drift и rollback с удалением только managed block.
-Отдельного `ALLOW_NEIGHBOR_DRIFT` больше нет: rollback не кладёт старый baseline
-поверх чужих routes.
+maintenance при neighbour drift, custom TLS через maintenance и rollback с
+удалением только managed block. Отдельного `ALLOW_NEIGHBOR_DRIFT` больше нет:
+rollback не кладёт старый baseline поверх чужих routes.
 
 ```bash
 # host: hermes-orenda

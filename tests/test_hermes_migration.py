@@ -21,6 +21,8 @@ DEPLOY = ROOT / "deploy" / "hermes"
 DNS_SCRIPT = DEPLOY / "check_dns_source.sh"
 CADDY_SCRIPT = DEPLOY / "caddy_site.sh"
 WAIT_SCRIPT = DEPLOY / "wait_target_health.sh"
+SWAP_SCRIPT = DEPLOY / "swap_source_db.sh"
+COMPARE_SCRIPT = DEPLOY / "compare_preflight_snapshot.sh"
 ENV_SCRIPT = DEPLOY / "check_target_env.py"
 GUARD_SCRIPT = DEPLOY / "preflight_guard.py"
 
@@ -673,13 +675,12 @@ def test_target_units_reference_target_scripts() -> None:
 
 def test_caddy_snippets_have_managed_markers_and_expected_bodies() -> None:
     production = (DEPLOY / "Caddyfile.webaccess").read_text(encoding="utf-8")
-    maintenance = (DEPLOY / "Caddyfile.webaccess.maintenance").read_text(encoding="utf-8")
-    for text in (production, maintenance):
-        assert text.count("# >>> webaccess-ai managed site >>>") == 1
-        assert text.count("# <<< webaccess-ai managed site <<<") == 1
+    assert production.count("# >>> webaccess-ai managed site >>>") == 1
+    assert production.count("# <<< webaccess-ai managed site <<<") == 1
     assert "reverse_proxy 127.0.0.1:8000" in production
-    assert 'respond "maintenance" 503' in maintenance
-    assert "reverse_proxy" not in maintenance
+    # Maintenance is derived from the saved production block, so a separate
+    # snippet would be a second source of truth for the same state.
+    assert not (DEPLOY / "Caddyfile.webaccess.maintenance").exists()
 
 
 def test_wait_target_health_uses_bounded_curl_and_succeeds(tmp_path: Path) -> None:
@@ -733,28 +734,41 @@ def test_wait_target_health_fails_closed_and_tells_operator_to_rollback(
 
 
 def test_snapshot_sql_is_read_only_and_has_no_secrets() -> None:
-    raw = (DEPLOY / "sql" / "snapshot.sql").read_text(encoding="utf-8")
-    text = raw.lower()
-    for table in ("alembic_version", "providers", "api_keys", "agent_tokens", "usage_log"):
-        assert table in text
-    # Only SQL statements matter; the header comment explains what is omitted.
-    statements = "\n".join(
-        line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("--")
-    )
-    for forbidden in (
-        "insert ",
-        "update ",
-        "delete ",
-        "drop ",
-        "alter ",
-        "create ",
-        "truncate ",
-        "copy ",
-        "query",
-        "token_hash",
-        "key_encrypted",
-    ):
-        assert forbidden not in statements, forbidden
+    expected_tables = {
+        "snapshot.sql": ("alembic_version", "providers", "api_keys", "agent_tokens", "usage_log"),
+        "snapshot_schema.sql": (
+            "information_schema",
+            "pg_indexes",
+            "pg_constraint",
+            "alembic_version",
+        ),
+        "snapshot_invariants.sql": ("alembic_version", "orphan_api_keys", "empty_key_mask"),
+    }
+    for name, tables in expected_tables.items():
+        raw = (DEPLOY / "sql" / name).read_text(encoding="utf-8")
+        text = raw.lower()
+        for table in tables:
+            assert table in text, (name, table)
+        # Only SQL statements matter; the header comment explains what is omitted.
+        statements = "\n".join(
+            line
+            for line in text.splitlines()
+            if line.strip() and not line.lstrip().startswith("--")
+        )
+        for forbidden in (
+            "insert ",
+            "update ",
+            "delete ",
+            "drop ",
+            "alter ",
+            "create ",
+            "truncate ",
+            "copy ",
+            "query",
+            "token_hash",
+            "key_encrypted",
+        ):
+            assert forbidden not in statements, (name, forbidden)
 
 
 def test_check_config_rejects_inline_secret_in_snippet(tmp_path: Path) -> None:
@@ -774,7 +788,368 @@ def test_check_config_rejects_inline_secret_in_snippet(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     with pytest.raises(module.CheckError, match="inline secret"):
-        module.check_snippet_shape(snippet, proxy=True, maintenance=False)
+        module.check_snippet_shape(snippet, proxy=True)
+
+
+CUSTOM_TLS_SNIPPET = (
+    "# >>> webaccess-ai managed site >>>\n"
+    "search.example.test {\n"
+    "\ttls {\n"
+    "\t\tdns cloudflare {env.CF_API_TOKEN}\n"
+    "\t}\n"
+    "\treverse_proxy 127.0.0.1:8000\n"
+    "}\n"
+    "# <<< webaccess-ai managed site <<<\n"
+)
+
+
+def test_caddy_default_tls_mode_is_acme(tmp_path: Path) -> None:
+    env = caddy_env(tmp_path)
+    prepare_caddy(tmp_path, env)
+
+    assert (state_dir(env) / "state.tls").read_text().strip() == "acme"
+    assert_sha256sum_check(state_dir(env) / "Caddyfile.production.sha256")
+
+
+def test_caddy_custom_tls_survives_maintenance_and_reactivation(tmp_path: Path) -> None:
+    env = caddy_env(tmp_path, snippet_body=CUSTOM_TLS_SNIPPET)
+    prepare_caddy(tmp_path, env)
+    caddyfile = Path(env["CADDYFILE"])
+    state = state_dir(env)
+
+    assert (state / "state.tls").read_text().strip() == "custom"
+    assert "dns cloudflare {env.CF_API_TOKEN}" in caddyfile.read_text()
+    result = run_script(CADDY_SCRIPT, ["check-production"], env=env, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert "tls=custom" in result.stdout
+
+    result = run_script(CADDY_SCRIPT, ["maintenance"], env=env, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    text = caddyfile.read_text()
+    assert "dns cloudflare {env.CF_API_TOKEN}" in text
+    assert 'respond "maintenance" 503' in text
+    assert "reverse_proxy" not in text
+    assert (state / "state.kind").read_text().strip() == "maintenance"
+    assert run_script(CADDY_SCRIPT, ["check-production"], env=env, cwd=tmp_path).returncode == 0
+
+    result = run_script(CADDY_SCRIPT, ["activate"], env=env, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    text = caddyfile.read_text()
+    assert "dns cloudflare {env.CF_API_TOKEN}" in text
+    assert "reverse_proxy 127.0.0.1:8000" in text
+    assert 'respond "maintenance" 503' not in text
+    assert (state / "state.kind").read_text().strip() == "activated"
+    assert run_script(CADDY_SCRIPT, ["check-production"], env=env, cwd=tmp_path).returncode == 0
+
+
+def test_caddy_check_production_rejects_tls_mode_mismatch(tmp_path: Path) -> None:
+    env = caddy_env(tmp_path, snippet_body=CUSTOM_TLS_SNIPPET)
+    prepare_caddy(tmp_path, env)
+    (state_dir(env) / "state.tls").write_text("acme\n", encoding="utf-8")
+
+    result = run_script(CADDY_SCRIPT, ["check-production"], env=env, cwd=tmp_path)
+    assert result.returncode == 1
+    assert "TLS mode mismatch" in result.stderr
+
+
+def test_caddy_check_production_rejects_tampered_saved_block(tmp_path: Path) -> None:
+    env = caddy_env(tmp_path)
+    prepare_caddy(tmp_path, env)
+    with (state_dir(env) / "Caddyfile.production").open("a", encoding="utf-8") as handle:
+        handle.write("# tampered\n")
+
+    result = run_script(CADDY_SCRIPT, ["check-production"], env=env, cwd=tmp_path)
+    assert result.returncode == 1
+    assert "does not match Caddyfile.production.sha256" in result.stderr
+
+
+def test_caddy_maintenance_requires_saved_production_block(tmp_path: Path) -> None:
+    env = caddy_env(tmp_path)
+    prepare_caddy(tmp_path, env)
+    (state_dir(env) / "Caddyfile.production").unlink()
+
+    result = run_script(CADDY_SCRIPT, ["maintenance"], env=env, cwd=tmp_path)
+    assert result.returncode == 1
+    assert "missing or empty file" in result.stderr
+
+
+def test_caddy_tls_failure_blocks_maintenance_until_new_prepare(tmp_path: Path) -> None:
+    env = caddy_env(tmp_path)
+    prepare_caddy(tmp_path, env)
+    failure_env = dict(env, TLS_FAILURE="1")
+
+    result = run_script(CADDY_SCRIPT, ["rollback"], env=failure_env, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert (state_dir(env) / "state.tls_failed").is_file()
+
+    result = run_script(CADDY_SCRIPT, ["maintenance"], env=env, cwd=tmp_path)
+    assert result.returncode == 1
+    assert "issuance failure" in result.stderr
+    result = run_script(CADDY_SCRIPT, ["activate"], env=env, cwd=tmp_path)
+    assert result.returncode == 1
+    assert "TLS/issuance failure" in result.stderr
+
+    result = run_script(CADDY_SCRIPT, ["prepare"], env=env, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert not (state_dir(env) / "state.tls_failed").exists()
+    result = run_script(CADDY_SCRIPT, ["activate"], env=env, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+
+
+def swap_env(
+    tmp_path: Path,
+    *,
+    fail_second: bool = False,
+    sessions: str = "",
+    previous_exists: bool = False,
+) -> dict[str, str]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    dbdir = tmp_path / "db"
+    (dbdir / "webaccess").mkdir(parents=True)
+    (dbdir / "webaccess_rollback").mkdir()
+    if previous_exists:
+        (dbdir / "gateway_pre_rollback").mkdir()
+    log = tmp_path / "docker.log"
+    sessions_file = tmp_path / "sessions"
+    if sessions:
+        sessions_file.write_text(sessions, encoding="utf-8")
+    fail = "1" if fail_second else "0"
+    stub = rf'''#!/bin/sh
+printf '%s\n' "$*" >> "{log}"
+dbdir="{dbdir}"
+case "$*" in *pg_isready*) exit 0;; esac
+cmd=
+for a in "$@"; do
+  case "$a" in ps|exec) cmd="$a"; break;; esac
+done
+case "$cmd" in
+ps) printf 'postgres-id\n'; exit 0;;
+exec)
+  sql=; db=
+  for a in "$@"; do db=$sql; sql=$a; done
+  case "$sql" in
+    *'$POSTGRES_DB'*) printf 'webaccess'; exit 0;;
+  esac
+  case "$sql" in
+    *'from pg_database'*)
+      name=$(printf '%s' "$sql" | sed -n "s/.*datname = '\([^']*\)'.*/\1/p")
+      [ -d "$dbdir/$name" ] && printf '1\n'
+      exit 0;;
+    *pg_terminate_backend*)
+      n=0
+      if [ -f "{sessions_file}" ]; then
+        n=$(wc -l < "{sessions_file}")
+        rm -f "{sessions_file}"
+      fi
+      printf '%s\n' "$n"; exit 0;;
+    *'from pg_stat_activity'*)
+      [ -f "{sessions_file}" ] && cat "{sessions_file}"
+      exit 0;;
+    *information_schema.tables*) printf '7\n'; exit 0;;
+    *version_num*) printf '0005\n'; exit 0;;
+    *'ALTER DATABASE'*)
+      pair=$(printf '%s' "$sql" | sed -n \
+        's/^ALTER DATABASE "\([^"]*\)" RENAME TO "\([^"]*\)"$/\1 \2/p')
+      set -- $pair
+      a=$1; b=$2
+      if [ "$a" = "gateway_pre_rollback" ] && [ "$b" = "webaccess" ]; then
+        mv "$dbdir/$a" "$dbdir/$b"; exit 0
+      fi
+      if [ "$a" = "webaccess" ] && [ "$b" = "gateway_pre_rollback" ]; then
+        mv "$dbdir/$a" "$dbdir/$b"; exit 0
+      fi
+      if [ "$a" = "webaccess_rollback" ] && [ "$b" = "webaccess" ]; then
+        if [ "{fail}" = "1" ]; then exit 1; fi
+        mv "$dbdir/$a" "$dbdir/$b"; exit 0
+      fi
+      exit 1;;
+  esac
+  exit 1;;
+esac
+exit 1
+'''
+    make_executable(bin_dir / "docker", stub)
+    return {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "WAI_ROOT": str(tmp_path),
+        "STUB_DBDIR": str(dbdir),
+        "STUB_LOG": str(log),
+        "STUB_SESSIONS": str(sessions_file),
+    }
+
+
+def test_swap_source_db_renames_working_and_keeps_safety_copy(tmp_path: Path) -> None:
+    env = swap_env(tmp_path)
+
+    result = run_script(SWAP_SCRIPT, [], env=env, cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    dbdir = tmp_path / "db"
+    assert (dbdir / "webaccess").is_dir()
+    assert (dbdir / "gateway_pre_rollback").is_dir()
+    assert not (dbdir / "webaccess_rollback").exists()
+    assert "swapped:" in result.stdout
+    log = (tmp_path / "docker.log").read_text()
+    assert 'ALTER DATABASE "webaccess" RENAME TO "gateway_pre_rollback"' in log
+    assert 'ALTER DATABASE "webaccess_rollback" RENAME TO "webaccess"' in log
+
+
+def test_swap_source_db_second_rename_failure_compensates(tmp_path: Path) -> None:
+    env = swap_env(tmp_path, fail_second=True)
+
+    result = run_script(SWAP_SCRIPT, [], env=env, cwd=tmp_path)
+
+    assert result.returncode == 1
+    assert "second rename failed" in result.stderr
+    assert "restored to webaccess" in result.stderr
+    dbdir = tmp_path / "db"
+    assert (dbdir / "webaccess").is_dir()
+    assert not (dbdir / "gateway_pre_rollback").exists()
+    assert (dbdir / "webaccess_rollback").is_dir()
+
+
+def test_swap_source_db_rejects_conflicting_safety_copy(tmp_path: Path) -> None:
+    env = swap_env(tmp_path, previous_exists=True)
+
+    result = run_script(SWAP_SCRIPT, [], env=env, cwd=tmp_path)
+
+    assert result.returncode == 1
+    assert "conflicting gateway_pre_rollback" in result.stderr
+
+
+def test_swap_source_db_rejects_non_idle_sessions(tmp_path: Path) -> None:
+    env = swap_env(tmp_path, sessions="active=1\n")
+
+    result = run_script(SWAP_SCRIPT, [], env=env, cwd=tmp_path)
+
+    assert result.returncode == 1
+    assert "non-idle sessions" in result.stderr
+
+
+def test_swap_source_db_terminates_only_idle_sessions(tmp_path: Path) -> None:
+    env = swap_env(tmp_path, sessions="idle=2\n")
+
+    result = run_script(SWAP_SCRIPT, [], env=env, cwd=tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    log = (tmp_path / "docker.log").read_text()
+    assert "pg_terminate_backend" in log
+
+
+INVARIANTS = (
+    "alembic_rows|1\n"
+    "alembic_version|0005\n"
+    "orphan_api_keys|0\n"
+    "orphan_usage_provider|0\n"
+    "orphan_usage_token|0\n"
+    "empty_key_mask|0\n"
+    "duplicate_provider_type|0\n"
+)
+
+
+def write_compare_inputs(tmp_path: Path, **overrides: str) -> dict[str, Path]:
+    defaults = {
+        "before": "row|1\n",
+        "after": "row|1\n",
+        "restored": "row|1\n",
+        "schema_before": "table|providers\n",
+        "schema_after": "table|providers\n",
+        "schema_restored": "table|providers\n",
+        "invariants": INVARIANTS,
+    }
+    defaults.update(overrides)
+    paths: dict[str, Path] = {}
+    for name, content in defaults.items():
+        path = tmp_path / name
+        path.write_text(content, encoding="utf-8")
+        paths[name] = path
+    return paths
+
+
+def run_compare(paths: dict[str, Path]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            str(COMPARE_SCRIPT),
+            "--before",
+            str(paths["before"]),
+            "--after",
+            str(paths["after"]),
+            "--restored",
+            str(paths["restored"]),
+            "--schema-before",
+            str(paths["schema_before"]),
+            "--schema-after",
+            str(paths["schema_after"]),
+            "--schema-restored",
+            str(paths["schema_restored"]),
+            "--invariants",
+            str(paths["invariants"]),
+        ],
+        text=True,
+        capture_output=True,
+    )
+
+
+def test_compare_preflight_snapshot_exact_when_source_is_stable(tmp_path: Path) -> None:
+    result = run_compare(write_compare_inputs(tmp_path))
+
+    assert result.returncode == 0, result.stderr
+    assert "compare: exact" in result.stdout
+
+
+def test_compare_preflight_snapshot_skips_logical_diff_when_source_changes(
+    tmp_path: Path,
+) -> None:
+    paths = write_compare_inputs(tmp_path, after="row|2\n", restored="row|9\n")
+
+    result = run_compare(paths)
+
+    assert result.returncode == 0, result.stderr
+    assert "schema+invariants" in result.stdout
+
+
+def test_compare_preflight_snapshot_rejects_logical_mismatch_when_stable(
+    tmp_path: Path,
+) -> None:
+    paths = write_compare_inputs(tmp_path, restored="row|2\n")
+
+    result = run_compare(paths)
+
+    assert result.returncode == 1
+    assert "logical snapshot differs" in result.stderr
+
+
+def test_compare_preflight_snapshot_rejects_schema_change_during_dump(
+    tmp_path: Path,
+) -> None:
+    paths = write_compare_inputs(tmp_path, schema_after="table|api_keys\n")
+
+    result = run_compare(paths)
+
+    assert result.returncode == 1
+    assert "source schema changed" in result.stderr
+
+
+def test_compare_preflight_snapshot_rejects_failed_invariant(tmp_path: Path) -> None:
+    paths = write_compare_inputs(
+        tmp_path, invariants=INVARIANTS.replace("orphan_api_keys|0", "orphan_api_keys|1")
+    )
+
+    result = run_compare(paths)
+
+    assert result.returncode == 1
+    assert "invariant not satisfied" in result.stderr
+
+
+def test_compare_preflight_snapshot_requires_all_host_local_inputs(tmp_path: Path) -> None:
+    paths = write_compare_inputs(tmp_path)
+    paths["before"].unlink()
+
+    result = run_compare(paths)
+
+    assert result.returncode == 1
+    assert "missing or empty input" in result.stderr
 
 
 def test_runbook_commands_and_state_order_match_scripts() -> None:
@@ -797,6 +1172,13 @@ def test_runbook_commands_and_state_order_match_scripts() -> None:
         "RPO_MODE",
         "awk '{print $1}'",
         "CONFIRM_DROP_FAILED_CUTOVER",
+        "swap_source_db.sh",
+        "/root/webaccess-rollback/snapshot.sql",
+        "compare_preflight_snapshot.sh",
+        "Caddyfile.production",
+        "state.tls",
+        "check-production",
+        "TLS_FAILURE=1",
     ):
         assert needle in text, needle
 
@@ -810,7 +1192,17 @@ def test_runbook_commands_and_state_order_match_scripts() -> None:
     )
     # Reverse restore and the DB swap happen before the DNS switch section.
     assert text.index("### 6.3 Reverse restore") < text.index("### 6.4 DNS switch")
-    assert text.index("RENAME TO gateway_pre_rollback") < text.index("### 6.4 DNS switch")
+    assert text.index("swap_source_db.sh") < text.index("### 6.4 DNS switch")
+    # Maintenance must fail closed on a non-503 answer.
+    maintenance_section = text[
+        text.index("### 6.2 Target maintenance") : text.index("### 6.3 Reverse restore")
+    ]
+    assert 'test "$status" = 503' in maintenance_section
+    assert "healthz || true" not in text
+    # The issuance-failure path never re-adds the HTTPS hostname.
+    scenario_b = text[text.index("#### Сценарий B") : text.index("#### Проверка DNS")]
+    assert "TLS_FAILURE=1 deploy/hermes/caddy_site.sh rollback" in scenario_b
+    assert "после issuance failure" in scenario_b
     # Reverse restore is still the default before a DNS switch.
     assert "### 6.6 Rollback до DNS switch" in text
     assert "RPO=smoke-only" in text
