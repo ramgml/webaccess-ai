@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -41,6 +42,12 @@ MAINTENANCE_SNIPPET = ROOT / "deploy" / "hermes" / "Caddyfile.webaccess.maintena
 POSTGRES_DIGEST = "sha256:0cefaabd882e42bcb2a2f3dc56d3ce4770560ba62fd7f197f1a2e008fd5731ab"
 SEARXNG_DIGEST = "sha256:64936ab0847aae6494d37edf688ce792b262e8467d48ad844c0bf3f899a45249"
 CRAWL4AI_DIGEST = "sha256:0b05666882bfb67f45d559a5b827839c54127b74aedd723f8ab338a3571b5fc9"
+
+INLINE_SECRET_RE = re.compile(
+    r"BEGIN [A-Z ]*PRIVATE KEY|"
+    r"(api[_-]?token|secret|password)\s*[:=]?\s*[A-Za-z0-9/+_-]{16,}",
+    re.IGNORECASE,
+)
 
 EXPECTED_IMAGES = {
     "postgres": f"postgres@{POSTGRES_DIGEST}",
@@ -273,14 +280,15 @@ def check_snippet_shape(path, *, proxy: bool, maintenance: bool) -> None:
         not any(directive.startswith(("handle", "route", "import")) for directive in directives),
         f"{path.name} must not carry unrelated routing directives",
     )
+    require(
+        not INLINE_SECRET_RE.search(text),
+        f"{path.name} contains an inline secret; use systemd credentials/environment",
+    )
 
 
 def check_caddy() -> bool:
     check_snippet_shape(CADDY_SNIPPET, proxy=True, maintenance=False)
     check_snippet_shape(MAINTENANCE_SNIPPET, proxy=False, maintenance=True)
-
-    text = CADDY_SNIPPET.read_text(encoding="utf-8")
-    require(bool(text.strip()), "Caddy snippet is empty")
 
     if shutil.which("caddy"):
         for snippet in (CADDY_SNIPPET, MAINTENANCE_SNIPPET):

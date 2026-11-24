@@ -15,12 +15,14 @@ rollback — в
 | `docker-compose.hermes.yml` | Compose override: без встроенного Caddy, gateway только на loopback, pinned-образы, изолированные имена, лимиты |
 | `Caddyfile.webaccess` | Append-only production site для системного Caddy (с managed-маркерами) |
 | `Caddyfile.webaccess.maintenance` | Тот же site, но с контролируемым `503` на время DNS/data rollback |
-| `caddy_site.sh` | `prepare`/`activate`/`maintenance`/`rollback` с SHA-256 guard и validate-before-reload |
+| `caddy_site.sh` | `prepare`/`activate`/`maintenance`/`rollback`: state machine, SHA-256 sidecars, validate-before-reload, atomic install с сохранением owner/mode |
+| `wait_target_health.sh` | Bounded TLS/health wait под внешним `timeout 180`; non-zero = rollback Caddy, DNS/data не трогать |
+| `sql/snapshot.sql` | Read-only snapshot providers/api_keys/agent_tokens/usage_log/alembic без query text и секретов |
 | `check_config.py` | Проверяет все целевые profiles и (если доступно) синтаксис Caddy |
 | `check_dns_source.sh` | Read-only gate: production-имя всё ещё указывает на source; multi-resolver, обязательный `dig` |
 | `check_images.sh` | Read-only gate: image ID на target совпадают с аудитом source |
 | `check_target_env.py` | Секретный gate target `.env` без вывода значений + fingerprint `FERNET_KEY` |
-| `preflight_guard.py` | Non-destructive guard writers для `webaccess_preflight`, обеих БД и контейнеров |
+| `preflight_guard.py` | Fail-closed guard writers: `preflight`/`final` без изменений, `freeze` завершает только `idle` сессии в обеих БД и перепроверяет их отсутствие |
 | `scripts/` | Target-скрипты warmup/restart/backup с полным Compose invocation |
 | `systemd/` | Target-юниты и таймеры; включаются только после smoke и проверенного restore |
 
@@ -144,24 +146,60 @@ ssh hermes-orenda 'python3 /srv/webaccess-ai/deploy/hermes/check_target_env.py c
 
 В системном Caddyfile есть другие production-маршруты. Никогда не заменяйте
 его файлом `Caddyfile.webaccess`: `caddy_site.sh` строит candidate append-only,
-фиксирует SHA-256 baseline/candidate, валидирует весь файл и устанавливает его
-атомарно.
+фиксирует baseline/candidate и state, проверяет записанные SHA-256 обычным
+`sha256sum -c`, валидирует весь файл, устанавливает его атомарно с сохранением
+owner/mode текущего Caddyfile и только затем делает `systemctl reload caddy`.
+
+Скрипт отказывается устанавливать managed block с inline secret (`PRIVATE KEY`,
+литеральные `api_token`/`secret`/`password`). DNS credentials и приватные ключи
+остаются в systemd environment/credentials.
 
 ```bash
 # host: hermes-orenda
 cd /srv/webaccess-ai
 deploy/hermes/caddy_site.sh prepare
+test -s /root/webaccess-migration/Caddyfile.candidate
+sha256sum -c /root/webaccess-migration/Caddyfile.candidate.sha256
 ```
 
-`prepare` сохраняет baseline в `/root/webaccess-migration/Caddyfile.baseline`
-(mode `0600`), строит `Caddyfile.candidate` и пишет `*.sha256`. Если baseline уже
-есть, текущий Caddyfile обязан совпадать с ним; иначе — abort и новый prepare
-после review.
+`prepare` сохраняет baseline (mode `0600`), строит candidate и пишет `*.sha256`
+в обычном формате `sha256sum`, поэтому документированная проверка работает
+буквально. Если baseline уже есть, текущий Caddyfile обязан совпадать с ним;
+иначе abort и новый prepare после review.
 
-Перед `activate` скрипт повторно сверяет hash baseline/candidate с sidecar,
-требует, чтобы текущий Caddyfile всё ещё совпадал с baseline, и только затем
-делает atomic install + `systemctl reload caddy`. Дрейф после prepare — abort без
-активации устаревшего candidate.
+Дальше `activate`:
+
+- из baseline устанавливает подготовленный candidate;
+- из `maintenance` пересобирает production block из актуального live-файла,
+  сохраняя чужие routes;
+- из `activated` ничего не меняет.
+
+После успешного reload пишутся `state.sha256` и `state.kind`
+(`baseline|activated|maintenance`). Дрейф относительно `state.sha256` не
+перезаписывается автоматически: разберитесь вручную.
+
+```bash
+sha256sum -c /root/webaccess-migration/state.sha256
+cat /root/webaccess-migration/state.kind
+```
+
+`maintenance` строит контролируемый `503` из актуального файла и сохраняет live
+neighbours. `rollback` удаляет только managed block из текущего файла (чужие
+routes остаются) и пишет `state.kind=baseline`. Повторный `rollback` без
+managed block — no-op.
+
+### Ожидание TLS/health
+
+`deploy/hermes/wait_target_health.sh` делает ограниченные HTTPS-запросы
+(`--connect-timeout 5 --max-time 15`) к target IP с production SNI. Запускайте
+его только под внешним `timeout 180`:
+
+```bash
+timeout 180 deploy/hermes/wait_target_health.sh
+```
+
+Non-zero означает, что нужный Caddy state не достигнут: выполните
+`caddy_site.sh rollback`, не трогая DNS и данные.
 
 ### Сценарий A — DNS-01 или заранее подготовленный сертификат
 
@@ -179,15 +217,15 @@ set -euo pipefail
 cd /srv/webaccess-ai
 TARGET_STATE=/root/webaccess-migration
 SNIPPET="$TARGET_STATE/Caddyfile.webaccess.dns01" deploy/hermes/caddy_site.sh prepare
+test -s "$TARGET_STATE/Caddyfile.candidate"
+sha256sum -c "$TARGET_STATE/Caddyfile.candidate.sha256"
 deploy/hermes/caddy_site.sh activate
-
-deadline=$((SECONDS + 180))
-until curl -fsS --resolve search-ai-1859.duckdns.org:443:185.250.181.70 \
-    https://search-ai-1859.duckdns.org/healthz >/dev/null; do
-  (( SECONDS < deadline )) || {
-    echo "STOP: TLS/health timeout"; deploy/hermes/caddy_site.sh rollback; exit 1; }
-  sleep 5
-done
+sha256sum -c "$TARGET_STATE/state.sha256"
+timeout 180 deploy/hermes/wait_target_health.sh || {
+  echo "STOP: TLS/health timeout; rolling back Caddy";
+  deploy/hermes/caddy_site.sh rollback;
+  exit 1;
+}
 ```
 
 Не кладите DNS credentials и приватные ключи в этот репозиторий.
@@ -203,14 +241,12 @@ resolver'ах:
 set -euo pipefail
 cd /srv/webaccess-ai
 deploy/hermes/caddy_site.sh activate
-deadline=$((SECONDS + 180))
-until curl -fsS --resolve search-ai-1859.duckdns.org:443:185.250.181.70 \
-    https://search-ai-1859.duckdns.org/healthz >/dev/null; do
-  (( SECONDS < deadline )) || {
-    echo "STOP: certificate/health timeout; rolling back Caddy";
-    deploy/hermes/caddy_site.sh rollback; exit 1; }
-  sleep 5
-done
+sha256sum -c /root/webaccess-migration/state.sha256
+timeout 180 deploy/hermes/wait_target_health.sh || {
+  echo "STOP: certificate/health timeout; rolling back Caddy";
+  deploy/hermes/caddy_site.sh rollback;
+  exit 1;
+}
 ```
 
 Bounded wait обязателен: без него ошибка ACME оставляет Caddy в бесконечном
@@ -228,11 +264,11 @@ cd /srv/webaccess-ai
 deploy/hermes/caddy_site.sh maintenance
 ```
 
-`rollback` сверяет текущий Caddyfile с активированным candidate. Если файл
-совпадает — восстанавливает baseline. Если Caddyfile изменился извне — не
-кладёт старый baseline поверх чужих правок, а удаляет только managed block из
-актуального файла, валидирует результат и перезагружает Caddy. Изменение
-соседних маршрутов требует review и `ALLOW_NEIGHBOR_DRIFT=1`.
+Последовательность maintenance/rollback проверяется fixture-тестами:
+`activated→maintenance→activated`, `activated→rollback→maintenance`,
+maintenance при neighbour drift и rollback с удалением только managed block.
+Отдельного `ALLOW_NEIGHBOR_DRIFT` больше нет: rollback не кладёт старый baseline
+поверх чужих routes.
 
 ```bash
 # host: hermes-orenda

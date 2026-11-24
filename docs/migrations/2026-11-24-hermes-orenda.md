@@ -229,7 +229,18 @@ SQL
 ### 3.3 Preflight dump и restore с проверкой архива
 
 Дамп — секрет: каталог `0700`, файл `0600`, fixed absolute path. Сначала
-снимите source-счётчики (см. 4.1), затем дамп:
+снимите read-only snapshot source (без query text, token hash и encrypted keys)
+и сохраните его на target рядом с dump:
+
+```bash
+# host: operator workstation
+set -euo pipefail
+ssh code-factory "cd /srv/webaccess-ai && docker compose exec -T postgres sh -c 'exec psql -v ON_ERROR_STOP=1 -U \"\$POSTGRES_USER\" -d \"\$POSTGRES_DB\" -At -f -'" \
+  < deploy/hermes/sql/snapshot.sql \
+  | ssh hermes-orenda 'umask 077; cat > /root/webaccess-migration/source-preflight.snapshot'
+```
+
+Затем дамп:
 
 ```bash
 # host: operator workstation
@@ -265,7 +276,21 @@ sha256sum -c "$PREFLIGHT_DUMP.sha256"
 
 `--single-transaction --exit-on-error` не оставляет частичных данных. При
 ошибке не повторяйте поверх: пересоздайте `webaccess_preflight` по 3.2 и
-восстановите заново.
+восстановите заново. Сравните восстановленную БД с source snapshot:
+
+```bash
+# host: hermes-orenda
+cd /srv/webaccess-ai
+COMPOSE=(docker compose --project-directory /srv/webaccess-ai \
+  --project-name webaccess-ai-hermes \
+  -f /srv/webaccess-ai/docker-compose.yml \
+  -f /srv/webaccess-ai/deploy/hermes/docker-compose.hermes.yml)
+"${COMPOSE[@]}" --profile hermes exec -T postgres sh -c \
+  'exec psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d webaccess_preflight -At -f -' \
+  < deploy/hermes/sql/snapshot.sql > /root/webaccess-migration/preflight.snapshot
+diff -u /root/webaccess-migration/source-preflight.snapshot \
+  /root/webaccess-migration/preflight.snapshot
+```
 
 Один раз выполните миграции и проверки:
 
@@ -278,19 +303,10 @@ COMPOSE=(docker compose --project-directory /srv/webaccess-ai \
   -f /srv/webaccess-ai/deploy/hermes/docker-compose.hermes.yml)
 "${COMPOSE[@]}" --profile hermes --profile preflight run --rm --no-deps gateway-preflight \
   uv run --no-dev alembic upgrade head
-
-"${COMPOSE[@]}" --profile hermes exec -T postgres sh -s <<'SQL'
-psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d webaccess_preflight -Atc \
-  "select version_num from alembic_version;"
-psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d webaccess_preflight -c \
-  "select 'providers' as table_name, count(*) from providers
-   union all select 'api_keys', count(*) from api_keys
-   union all select 'agent_tokens', count(*) from agent_tokens
-   union all select 'usage_log', count(*) from usage_log;"
-SQL
 ```
 
-Ожидается `0005` и счётчики source snapshot. Расхождение — блокер.
+После миграции snapshot preflight должен остаться без diff, а
+`alembic_version` — `0005`. Любое расхождение — блокер.
 
 ### 3.4 Preflight gateway и явная проверка preflight writers
 
@@ -429,6 +445,18 @@ HTTP gate теперь ожидаемо 503; проверяйте DNS-only. По
 SKIP_HEALTH=1 deploy/hermes/check_dns_source.sh
 ```
 
+Снимите source snapshot непосредственно перед dump, без промежуточных действий:
+
+```bash
+# host: operator workstation
+set -euo pipefail
+ssh code-factory "cd /srv/webaccess-ai && docker compose exec -T postgres sh -c 'exec psql -v ON_ERROR_STOP=1 -U \"\$POSTGRES_USER\" -d \"\$POSTGRES_DB\" -At -f -'" \
+  < deploy/hermes/sql/snapshot.sql \
+  | ssh hermes-orenda 'umask 077; cat > /root/webaccess-migration/source-final.snapshot'
+```
+
+Сразу после snapshot снимите dump:
+
 ```bash
 # host: operator workstation
 set -euo pipefail
@@ -512,7 +540,8 @@ SQL
 ### 4.4 Restore и однократные миграции (fail-fast)
 
 Абсолютные пути, `test -s`, SHA-256 и `pg_restore -l` проверяются в том же
-блоке, где выполняется restore:
+блоке, где выполняется restore. Restore и Alembic разделены, чтобы ошибка
+миграции не запускала повторный restore поверх данных:
 
 ```bash
 # host: hermes-orenda
@@ -527,20 +556,74 @@ test -s "$FINAL_DUMP"
 sha256sum -c "$FINAL_DUMP.sha256"
 "${COMPOSE[@]}" --profile hermes exec -T postgres pg_restore -l <"$FINAL_DUMP" >/dev/null
 
-"${COMPOSE[@]}" --profile hermes exec -T postgres sh -c \
-  'exec pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --single-transaction --exit-on-error --no-owner --no-privileges' \
-  <"$FINAL_DUMP" \
-  && "${COMPOSE[@]}" --profile hermes --profile production run --rm --no-deps gateway \
-       uv run --no-dev alembic upgrade head \
-  || { echo "STOP: restore or migration failed; recreate the clean DB per 4.3 and restore again"; exit 1; }
+if ! "${COMPOSE[@]}" --profile hermes exec -T postgres sh -c \
+    'exec pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --single-transaction --exit-on-error --no-owner --no-privileges' \
+    <"$FINAL_DUMP"; then
+  echo "STOP: restore failed; the transaction rolled back. Recreate the empty DB per 4.3 and restore again."
+  exit 1
+fi
+
+if ! "${COMPOSE[@]}" --profile hermes --profile production run --rm --no-deps gateway \
+    uv run --no-dev alembic upgrade head; then
+  echo "STOP: migration failed after a verified restore. Retry the migration only; do not restore over the data."
+  echo "Forced clean recreate is allowed only for the known failed cutover with owner approval, see 4.4.1."
+  exit 1
+fi
 ```
 
-При ошибке restore `--single-transaction` откатывает данные. Alembic в этом
-случае **не запускается** (`&&`). Не мигрируйте поверх частичного restore:
-только остановка, повторный guard/clean recreate по 4.3 и новый restore.
+Ошибка restore и ошибка миграции разделены. Restore с
+`--single-transaction` откатывает данные, после чего допустим только clean
+recreate по 4.3 и новый restore. Ошибка Alembic после успешного restore **не
+разрешает** повторный restore: сначала повторите только миграцию; если она
+несовместима, используйте 4.4.1 с явным подтверждением.
 
-Проверьте `alembic_version = 0005`, счётчики и provider/token/usage/quota
-состояние относительно quiesced source snapshot:
+Сравните мигрированную target БД с source snapshot, снятым перед dump:
+
+```bash
+# host: hermes-orenda
+set -euo pipefail
+cd /srv/webaccess-ai
+COMPOSE=(docker compose --project-directory /srv/webaccess-ai \
+  --project-name webaccess-ai-hermes \
+  -f /srv/webaccess-ai/docker-compose.yml \
+  -f /srv/webaccess-ai/deploy/hermes/docker-compose.hermes.yml)
+"${COMPOSE[@]}" --profile hermes exec -T postgres sh -c \
+  'exec psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At -f -' \
+  < deploy/hermes/sql/snapshot.sql > /root/webaccess-migration/final.snapshot
+diff -u /root/webaccess-migration/source-final.snapshot \
+  /root/webaccess-migration/final.snapshot
+```
+
+`diff` должен быть пустым; `alembic_version` внутри snapshot обязан быть `0005`.
+Запишите SHA-256 `final.dump`, размер, `pg_restore -l` и оба snapshot в
+migration record.
+
+#### 4.4.1 Forced clean recreate (только по owner approval)
+
+Этот путь применим только к известной failed-cutover БД, dump которой уже
+проверен. Default guard не ослабляется: без точного имени БД команда
+отказывается работать.
+
+```bash
+# host: hermes-orenda
+cd /srv/webaccess-ai
+test -n "${CONFIRM_DROP_FAILED_CUTOVER:-}" || { echo "refusing: set CONFIRM_DROP_FAILED_CUTOVER=<db> after owner approval"; exit 1; }
+COMPOSE=(docker compose --project-directory /srv/webaccess-ai \
+  --project-name webaccess-ai-hermes \
+  -f /srv/webaccess-ai/docker-compose.yml \
+  -f /srv/webaccess-ai/deploy/hermes/docker-compose.hermes.yml)
+"${COMPOSE[@]}" --profile hermes exec -T \
+  -e CONFIRM_DROP_FAILED_CUTOVER="$CONFIRM_DROP_FAILED_CUTOVER" postgres sh -s <<'SQL'
+test "$CONFIRM_DROP_FAILED_CUTOVER" = "$POSTGRES_DB" || { echo "refusing: confirmation does not match $POSTGRES_DB" >&2; exit 1; }
+psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d postgres \
+  -c "DROP DATABASE IF EXISTS \"$POSTGRES_DB\";" \
+  -c "CREATE DATABASE \"$POSTGRES_DB\" OWNER \"$POSTGRES_USER\";"
+SQL
+```
+
+После пересоздания повторите restore и миграцию ровно по 4.4 (restore из того же
+проверенного `final.dump` в чистую БД, затем `alembic upgrade head`), затем
+сравните target с source-final snapshot:
 
 ```bash
 # host: hermes-orenda
@@ -549,16 +632,14 @@ COMPOSE=(docker compose --project-directory /srv/webaccess-ai \
   --project-name webaccess-ai-hermes \
   -f /srv/webaccess-ai/docker-compose.yml \
   -f /srv/webaccess-ai/deploy/hermes/docker-compose.hermes.yml)
-"${COMPOSE[@]}" --profile hermes exec -T postgres sh -s <<'SQL'
-psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc \
-  "select version_num from alembic_version;"
-psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c \
-  "select 'providers' as table_name, count(*) from providers
-   union all select 'api_keys', count(*) from api_keys
-   union all select 'agent_tokens', count(*) from agent_tokens
-   union all select 'usage_log', count(*) from usage_log;"
-SQL
+"${COMPOSE[@]}" --profile hermes exec -T postgres sh -c \
+  'exec psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At -f -' \
+  < deploy/hermes/sql/snapshot.sql > /root/webaccess-migration/final.snapshot
+diff -u /root/webaccess-migration/source-final.snapshot \
+  /root/webaccess-migration/final.snapshot
 ```
+
+`diff` должен быть пустым; `alembic_version` внутри snapshot обязан быть `0005`.
 
 ### 4.5 Запуск target gateway
 
@@ -580,8 +661,18 @@ loopback smoke не зелёный.
 ### 4.6 Caddy и DNS: два сценария
 
 Активация и rollback выполняются только через `deploy/hermes/caddy_site.sh`:
-он сверяет SHA-256 baseline/candidate, валидирует Caddy до reload и
-устанавливает файл атомарно.
+он строит candidate append-only, проверяет записанные SHA-256 через
+`sha256sum -c`, валидирует Caddy до reload, устанавливает файл атомарно с
+сохранением owner/mode и фиксирует state (`state.sha256` + `state.kind`).
+
+Ожидание TLS/health вынесено в `deploy/hermes/wait_target_health.sh` и всегда
+запускается под внешним `timeout 180`. Не начинайте DNS switch или data
+recovery, если Caddy state не достигнут:
+
+```bash
+sha256sum -c /root/webaccess-migration/state.sha256
+cat /root/webaccess-migration/state.kind   # ожидается activated
+```
 
 #### Сценарий A — DNS-01 или заранее подготовленный сертификат
 
@@ -601,16 +692,16 @@ set -euo pipefail
 cd /srv/webaccess-ai
 TARGET_STATE=/root/webaccess-migration
 SNIPPET="$TARGET_STATE/Caddyfile.webaccess.dns01" deploy/hermes/caddy_site.sh prepare
-deploy/hermes/caddy_site.sh activate
 test -s "$TARGET_STATE/Caddyfile.candidate"
 sha256sum -c "$TARGET_STATE/Caddyfile.candidate.sha256"
-
-deadline=$((SECONDS + 180))
-until curl -fsS --resolve search-ai-1859.duckdns.org:443:185.250.181.70 \
-    https://search-ai-1859.duckdns.org/healthz >/dev/null; do
-  (( SECONDS < deadline )) || { echo "STOP: TLS/health timeout"; deploy/hermes/caddy_site.sh rollback; exit 1; }
-  sleep 5
-done
+deploy/hermes/caddy_site.sh activate
+sha256sum -c "$TARGET_STATE/state.sha256"
+test "$(cat "$TARGET_STATE/state.kind")" = activated
+timeout 180 deploy/hermes/wait_target_health.sh || {
+  echo "STOP: TLS/health timeout; rolling back Caddy, DNS and data untouched";
+  deploy/hermes/caddy_site.sh rollback;
+  exit 1;
+}
 echo "target TLS and gateway are green before DNS switch"
 ```
 
@@ -646,20 +737,17 @@ done
 set -euo pipefail
 cd /srv/webaccess-ai
 deploy/hermes/caddy_site.sh activate
-deadline=$((SECONDS + 180))
-until curl -fsS --resolve search-ai-1859.duckdns.org:443:185.250.181.70 \
-    https://search-ai-1859.duckdns.org/healthz >/dev/null; do
-  (( SECONDS < deadline )) || {
-    echo "STOP: certificate/health timeout; rolling back Caddy";
-    deploy/hermes/caddy_site.sh rollback;
-    exit 1;
-  }
-  sleep 5
-done
+sha256sum -c /root/webaccess-migration/state.sha256
+test "$(cat /root/webaccess-migration/state.kind)" = activated
+timeout 180 deploy/hermes/wait_target_health.sh || {
+  echo "STOP: certificate/health timeout; rolling back Caddy";
+  deploy/hermes/caddy_site.sh rollback;
+  exit 1;
+}
 ```
 
-При timeout/ошибке сертификата — немедленно `caddy_site.sh rollback`, затем DNS
-и data rollback по разделу 6. Не оставляйте Caddy в retry.
+При timeout/ошибке сертификата — немедленно `caddy_site.sh rollback`, затем
+DNS и data rollback по разделу 6. Не оставляйте Caddy в retry.
 
 #### Проверка DNS
 
@@ -751,8 +839,10 @@ systemctl list-timers 'webaccess-ai-hermes-*'
 
 ## 6. Детерминированный rollback
 
-Сначала заморозьте target writers; одновременная запись в оба контура
-запрещена. Зафиксируйте точное состояние target DB и внешние side effects.
+Порядок фиксирован: target maintenance 503 → freeze → target snapshot → dump →
+reverse restore на source (DNS всё ещё на target) → проверки и swap БД на
+source → проверка source → только затем DNS switch → удаление target vhost.
+DNS не переключается до успешного reverse restore, проверок и готовности source.
 
 ### 6.1 RPO и классификация target-записей
 
@@ -762,14 +852,34 @@ Production smoke уже пишет `usage_log` и расходует provider qu
 
 | Ситуация | Default (RPO=0) | Допустимое исключение |
 |---|---|---|
-| Rollback до DNS switch | target не видит внешних клиентов; smoke-записи всё равно сохраняются reverse restore | owner может письменно принять `RPO=smoke-only` и отбросить target DB; provider quota всё равно списана |
+| Rollback до DNS switch | тот же reverse restore: smoke-записи `usage_log`/quota сохраняются | письменный owner approval `RPO=smoke-only` разрешает отбросить target DB; provider quota всё равно списана |
 | Rollback после DNS switch | reverse dump/restore всех target-записей | roll-forward на target, если reverse restore не отрепетирован |
 | Reverse restore невозможен | roll-forward на target; DNS остаётся на target | отбросить target-записи только с явным owner approval и записанным RPO |
 
 Любая потеря данных требует явного owner approval и записи RPO в migration
-record.
+record. Default rollback всегда включает reverse restore, в том числе до DNS
+switch.
 
-### 6.2 Freeze target и сохранение dump
+### 6.2 Target maintenance 503, freeze и dump
+
+Сначала переведите managed block в maintenance: stale-клиенты ещё могут прийти
+на target. Только после этого останавливайте writers — так ingress не пишет в
+БД в момент freeze.
+
+```bash
+# host: hermes-orenda
+set -euo pipefail
+cd /srv/webaccess-ai
+deploy/hermes/caddy_site.sh maintenance
+test "$(cat /root/webaccess-migration/state.kind)" = maintenance
+curl -fsS -o /dev/null -w '%{http_code}\n' \
+  --resolve search-ai-1859.duckdns.org:443:185.250.181.70 \
+  https://search-ai-1859.duckdns.org/healthz || true
+```
+
+Ожидается `503`. Если maintenance построить нельзя, не кладите старый baseline
+поверх чужого файла: снимите diff и удалите только managed block через
+`deploy/hermes/caddy_site.sh rollback`, затем повторите `maintenance`.
 
 ```bash
 # host: hermes-orenda
@@ -782,6 +892,44 @@ COMPOSE=(docker compose --project-directory /srv/webaccess-ai \
 "${COMPOSE[@]}" --profile hermes --profile production stop gateway || true
 "${COMPOSE[@]}" --profile hermes --profile preflight stop gateway-preflight || true
 python3 deploy/hermes/preflight_guard.py freeze
+```
+
+Guard `freeze` fail-closed: non-zero `compose ps` — ошибка, остановленный
+сервис — только пустой stdout при rc=0. Non-idle сессии в любой из двух БД
+прерывают guard; обычные `idle` сессии завершаются, после чего обе БД
+перепроверяются на полное отсутствие client sessions. Не ослабляйте guard и не
+убивайте non-idle сессии вручную «на удачу».
+
+Snapshot target непосредственно перед dump:
+
+```bash
+# host: hermes-orenda
+set -euo pipefail
+cd /srv/webaccess-ai
+COMPOSE=(docker compose --project-directory /srv/webaccess-ai \
+  --project-name webaccess-ai-hermes \
+  -f /srv/webaccess-ai/docker-compose.yml \
+  -f /srv/webaccess-ai/deploy/hermes/docker-compose.hermes.yml)
+umask 077
+"${COMPOSE[@]}" --profile hermes exec -T postgres sh -c \
+  'exec psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At -f -' \
+  < deploy/hermes/sql/snapshot.sql > /root/webaccess-migration/target-pre-rollback.snapshot
+chmod 0600 /root/webaccess-migration/target-pre-rollback.snapshot
+sha256sum /root/webaccess-migration/target-pre-rollback.snapshot \
+  > /root/webaccess-migration/target-pre-rollback.snapshot.sha256
+chmod 0600 /root/webaccess-migration/target-pre-rollback.snapshot.sha256
+```
+
+Сразу после snapshot, без промежуточных действий, снимите dump:
+
+```bash
+# host: hermes-orenda
+set -euo pipefail
+cd /srv/webaccess-ai
+COMPOSE=(docker compose --project-directory /srv/webaccess-ai \
+  --project-name webaccess-ai-hermes \
+  -f /srv/webaccess-ai/docker-compose.yml \
+  -f /srv/webaccess-ai/deploy/hermes/docker-compose.hermes.yml)
 ROLLBACK_DUMP=/root/webaccess-migration/rollback.dump
 umask 077
 "${COMPOSE[@]}" --profile hermes exec -T postgres sh -c \
@@ -795,46 +943,29 @@ sha256sum "$ROLLBACK_DUMP" >"$ROLLBACK_DUMP.sha256"
 chmod 0600 "$ROLLBACK_DUMP.sha256"
 ```
 
-Guard `freeze` требует остановленные gateways и отсутствие non-idle сессий, но
-не требует пустой рабочей БД: на target уже есть production-данные. Если guard не
-прошёл — не продолжайте; разберите сессии вручную, не убивайте их
-автоматически.
+### 6.3 Reverse restore (default; DNS ещё на target)
 
-### 6.3 Target maintenance 503 до схождения DNS
-
-Не убирайте vhost сразу: stale-клиенты ещё могут прийти на target. Переведите
-managed block в maintenance и держите 503, пока DNS-кэши не сойдутся:
-
-```bash
-# host: hermes-orenda
-cd /srv/webaccess-ai
-deploy/hermes/caddy_site.sh maintenance
-curl -fsS -o /dev/null -w '%{http_code}\n' --resolve search-ai-1859.duckdns.org:443:185.250.181.70 \
-  https://search-ai-1859.duckdns.org/healthz || true
-```
-
-Ожидается `503`. Если maintenance candidate нельзя построить из-за дрейфа
-Caddyfile, не восстанавливайте старый baseline поверх чужого файла: сначала
-снимите diff и удалите только managed block (`caddy_site.sh rollback` с
-`ALLOW_NEIGHBOR_DRIFT=1` после review).
-
-### 6.4 Reverse restore (default)
-
-Сначала верните DNS на source у владельца DNS и дождитесь, что source снова
-принимает трафик; target остаётся в maintenance. Затем перенесите target dump
-на source в каталог `0700`, проверьте SHA-256 и восстановите в чистую
-`webaccess_rollback` (не в рабочую БД):
+DNS остаётся на target до конца этого раздела. Source не принимает внешний
+трафик, поэтому restore в отдельную `webaccess_rollback` безопасен и не
+конкурирует с клиентами. Передача dump и snapshot:
 
 ```bash
 # host: operator workstation
 set -euo pipefail
-ssh hermes-orenda 'sha256sum /root/webaccess-migration/rollback.dump' > /tmp/rollback.sha
+TARGET_HASH="$(ssh hermes-orenda 'sha256sum /root/webaccess-migration/rollback.dump' | awk '{print $1}')"
 ssh hermes-orenda 'cat /root/webaccess-migration/rollback.dump' \
   | ssh code-factory 'umask 077; install -d -m 0700 /root/webaccess-rollback; \
-      cat > /root/webaccess-rollback/rollback.dump; chmod 0600 /root/webaccess-rollback/rollback.dump'
-ssh code-factory 'sha256sum /root/webaccess-rollback/rollback.dump' > /tmp/rollback.sha.remote
-diff -u /tmp/rollback.sha /tmp/rollback.sha.remote
+      cat > /root/webaccess-rollback/rollback.dump; \
+      chmod 0600 /root/webaccess-rollback/rollback.dump'
+ssh hermes-orenda 'cat /root/webaccess-migration/target-pre-rollback.snapshot' \
+  | ssh code-factory 'umask 077; install -d -m 0700 /root/webaccess-rollback; \
+      cat > /root/webaccess-rollback/target-pre-rollback.snapshot; \
+      chmod 0600 /root/webaccess-rollback/target-pre-rollback.snapshot'
+SOURCE_HASH="$(ssh code-factory 'sha256sum /root/webaccess-rollback/rollback.dump' | awk '{print $1}')"
+test "$TARGET_HASH" = "$SOURCE_HASH" || { echo "STOP: rollback dump hash mismatch"; exit 1; }
 ```
+
+Сравниваются только hash-поля: пути в `sha256sum` на двух хостах разные.
 
 ```bash
 # host: code-factory
@@ -853,36 +984,28 @@ docker compose exec -T postgres sh -c \
   <"$ROLLBACK_DUMP"
 ```
 
-Проверьте схему и данные до открытия source на запись:
+Сверьте восстановленную БД с **target snapshot**, из которого сделан dump:
 
 ```bash
 # host: code-factory
+set -euo pipefail
 cd /srv/webaccess-ai
-docker compose exec -T postgres sh -s <<'SQL'
-psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d webaccess_rollback -Atc \
-  "select version_num from alembic_version;"
-psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d webaccess_rollback -c \
-  "select 'providers' as table_name, count(*) from providers
-   union all select 'api_keys', count(*) from api_keys
-   union all select 'agent_tokens', count(*) from agent_tokens
-   union all select 'usage_log', count(*) from usage_log;"
-psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d webaccess_rollback -c \
-  "select status, count(*) from api_keys group by status order by status;
-   select id, type, capability, monthly_quota, reset_day from providers order by id;
-   select count(*) as usage_rows, max(created_at) as latest_usage from usage_log;
-   select count(*) as exhausted_keys from api_keys where exhausted_until > now();"
-SQL
+docker compose exec -T postgres sh -c \
+  'exec psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d webaccess_rollback -At -f -' \
+  < deploy/hermes/sql/snapshot.sql > /root/webaccess-rollback/restored.snapshot
+diff -u /root/webaccess-rollback/target-pre-rollback.snapshot \
+  /root/webaccess-rollback/restored.snapshot
 ```
 
-Сверяйте не с устаревшим source snapshot, а с **target dump**, из которого
-сделан rollback: schema и `alembic_version` обязаны быть source-compatible
-(`0005`), а counts/token/provider state/`api_keys.status`/`exhausted_until`/
-`usage_log` (из него выводится quota) — совпадать с target dump. Расхождение
-между restored DB и target dump — стоп. Только после успеха остановите source
-writers (они уже остановлены) и замените рабочую БД:
+`diff` должен быть пустым. Это покрывает `alembic_version`, providers,
+api_keys (mask/status/exhausted_until), agent_tokens и usage_log counts. Любое
+расхождение — стоп до swap БД.
+
+Замените рабочую БД только после успешного сравнения:
 
 ```bash
 # host: code-factory
+set -euo pipefail
 cd /srv/webaccess-ai
 docker compose exec -T postgres sh -s <<'SQL'
 psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d postgres -c \
@@ -895,36 +1018,65 @@ psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d postgres -c \
 SQL
 ```
 
-Проверьте `alembic_version`, counts и `pg_isready` на рабочей БД, затем
-запустите source:
+Проверьте рабочую БД и поднимите source, не трогая DNS:
 
 ```bash
 # host: code-factory
+set -euo pipefail
 cd /srv/webaccess-ai
+docker compose exec -T postgres sh -c \
+  'exec psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc \
+     "select version_num from alembic_version;"'
+docker compose exec -T postgres sh -c \
+  'exec pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
 docker compose start gateway crawl4ai
 systemctl start webaccess-crawl4ai-warmup.timer webaccess-crawl4ai-restart.timer
 docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile
-docker compose exec -T postgres pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"
 ```
 
 ```bash
 # host: operator workstation
+curl -fsS --resolve search-ai-1859.duckdns.org:443:185.221.23.231 \
+  https://search-ai-1859.duckdns.org/healthz
+```
+
+Source обслуживает production снова, DNS ещё на target. Если проверка не
+прошла — не переключайте DNS: target остаётся в maintenance, разберите source.
+
+### 6.4 DNS switch и удаление target vhost
+
+Владелец DNS переключает A-запись на source. До схождения кэшей target
+остаётся в maintenance 503:
+
+```bash
+# host: operator workstation
+for resolver in 1.1.1.1 8.8.8.8 9.9.9.9; do
+  dig +noall +answer "@$resolver" A search-ai-1859.duckdns.org
+done
 deploy/hermes/check_dns_source.sh
 ```
 
-До истечения DNS TTL target Caddy остаётся в maintenance 503. После схождения
-кэшей на всех resolver'ах уберите target vhost:
+После истечения TTL и успешного `check_dns_source.sh` уберите target vhost и
+остановите target:
 
 ```bash
 # host: hermes-orenda
+set -euo pipefail
 cd /srv/webaccess-ai
 deploy/hermes/caddy_site.sh rollback
 systemctl is-active caddy
+COMPOSE=(docker compose --project-directory /srv/webaccess-ai \
+  --project-name webaccess-ai-hermes \
+  -f /srv/webaccess-ai/docker-compose.yml \
+  -f /srv/webaccess-ai/deploy/hermes/docker-compose.hermes.yml)
+"${COMPOSE[@]}" --profile hermes --profile production stop gateway || true
+"${COMPOSE[@]}" --profile hermes --profile preflight stop gateway-preflight || true
 ```
 
-Rollback завершён только после: DNS проверен с нескольких resolver'ов с учётом
-кэшей; target vhost удалён; source `/healthz` 200; инцидент и проверки записаны;
-потраченная provider quota зафиксирована (она необратима).
+Rollback завершён только после: source `/healthz` 200; DNS проверен с
+нескольких resolver'ов с учётом кэшей; target vhost удалён, Caddy активен;
+target БД не повышалась; инцидент и проверки записаны; потраченная provider
+quota зафиксирована (она необратима).
 
 ### 6.5 Roll-forward (если reverse restore нерепетирован/несовместим)
 
@@ -933,42 +1085,80 @@ Rollback завершён только после: DNS проверен с не�
 - Не восстанавливайте старую source DB поверх target-записей.
 - Зафиксируйте в migration record, какие target-записи сохраняются и какой RPO
   принят; source остаётся остановленным.
-- Если позже понадобится reverse restore, он выполняется только по 6.4 после
+- Если позже понадобится reverse restore, он выполняется только по 6.3 после
   отдельной репетиции.
 
 ### 6.6 Rollback до DNS switch
 
+DNS ещё указывает на source, но target smoke уже пишет `usage_log` и расходует
+provider quota. Поэтому default для этого случая — тот же путь 6.2 → 6.4:
+maintenance 503 на target, freeze, snapshot/dump, reverse restore на source,
+проверки, swap БД и только затем удаление target vhost. DNS при этом не
+переключается (он и так на source).
+
+Пропуск reverse restore и простой перезапуск source допустимы только при
+письменно зафиксированном owner approval `RPO=smoke-only`: target DB
+отбрасывается, provider quota остаётся потраченной. Guard ниже требует явный
+`RPO_MODE`; без него команда отказывается работать.
+
 ```bash
 # host: hermes-orenda
+set -euo pipefail
 cd /srv/webaccess-ai
-deploy/hermes/caddy_site.sh rollback   # если сценарий A уже активировал site
-cd /srv/webaccess-ai
+test "${RPO_MODE:-}" = "smoke-only" || {
+  echo "refusing: default is reverse restore per 6.2-6.4; RPO_MODE=smoke-only requires recorded owner approval";
+  exit 1;
+}
+deploy/hermes/caddy_site.sh rollback
 COMPOSE=(docker compose --project-directory /srv/webaccess-ai \
   --project-name webaccess-ai-hermes \
   -f /srv/webaccess-ai/docker-compose.yml \
   -f /srv/webaccess-ai/deploy/hermes/docker-compose.hermes.yml)
 "${COMPOSE[@]}" --profile hermes --profile production stop gateway || true
 "${COMPOSE[@]}" --profile hermes --profile preflight stop gateway-preflight || true
+python3 deploy/hermes/preflight_guard.py freeze
+ROLLBACK_DUMP=/root/webaccess-migration/rollback.dump
+umask 077
+"${COMPOSE[@]}" --profile hermes exec -T postgres sh -c \
+  'exec pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc --no-owner --no-privileges' \
+  >"$ROLLBACK_DUMP.partial"
+test -s "$ROLLBACK_DUMP.partial"
+mv "$ROLLBACK_DUMP.partial" "$ROLLBACK_DUMP"
+chmod 0600 "$ROLLBACK_DUMP"
+sha256sum "$ROLLBACK_DUMP" >"$ROLLBACK_DUMP.sha256"
+chmod 0600 "$ROLLBACK_DUMP.sha256"
+```
 
+Evidence dump сохраняется даже при отбрасывании target DB. Target остаётся
+остановленным, его БД не повышается. Source не восстанавливается и не
+перезапускается с target-данными:
+
+```bash
 # host: code-factory
+set -euo pipefail
 cd /srv/webaccess-ai
 docker compose start gateway crawl4ai
 systemctl start webaccess-crawl4ai-warmup.timer webaccess-crawl4ai-restart.timer
 docker compose exec -T caddy caddy reload --config /etc/caddy/Caddyfile
+docker compose exec -T postgres sh -c \
+  'exec psql -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc \
+     "select version_num from alembic_version;"'
 ```
 
-Target остаётся остановленным, его БД не повышается. Проверьте source
-`pg_isready`, `alembic_version`, counts и public `/healthz` 200 (DNS ещё на
-source).
+Проверьте source `pg_isready`, `alembic_version`, counts и public `/healthz`
+200 (DNS уже на source). В migration record запишите `RPO=smoke-only`, что
+target DB отброшена и какие записи потеряны.
 
 ## 7. Открытые вопросы и решения владельца
 
 1. **ACME-сценарий.** Системный Caddy не имеет проверенного DNS-01-модуля;
    default — сценарий B. Для A нужна некоммитимая конфигурация и bounded wait
    (4.6).
-2. **RPO и rollback rehearsal.** Выберите default RPO=0 reverse restore или
-   roll-forward; отрепетируйте до окна. Smoke пишет `usage_log`/quota, поэтому
-   отбрасывание target DB требует письменного owner approval.
+2. **RPO и rollback rehearsal.** Default — RPO=0 reverse restore, в том числе
+   при rollback до DNS switch; roll-forward только как исключение. Отрепетируйте
+   до окна. Smoke пишет `usage_log`/quota, поэтому пропуск reverse restore
+   (`RPO_MODE=smoke-only`) и отбрасывание target DB требуют письменного owner
+   approval.
 3. **Ёмкость target.** 5,8 GiB RAM, 1,7 GiB занято; Compose ceilings ~3,9 GiB.
    Проверьте Crawl4AI peak/OOM в preflight.
 4. **Воспроизводимость gateway.** Только `docker save/load`; rebuild требует

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Writer/connection guards for the hermes-orenda migration.
 
-The guards are deliberately non-destructive. They never drop a database and
-never terminate a session on their own: they report an unexpected state and
-exit non-zero. Only the explicit `terminate-idle` subcommand terminates
-sessions, and only after the final guard passed and only for known `idle`
-sessions in the configured working database.
+The guards never drop a database. `preflight` and `final` only report state.
+`freeze` may terminate known plain `idle` sessions (and then re-check that the
+databases are empty) so a dump cannot race a session that starts writing;
+active/transactional sessions always abort. `terminate-idle` remains the
+explicit pre-restore helper for the working database.
 
 Phases:
   preflight      -- the throwaway preflight gateway is stopped and
@@ -13,9 +13,9 @@ Phases:
   final          -- both gateways are stopped, neither the working database nor
                     `webaccess_preflight` has active/transactional sessions,
                     and the working database still has no user tables;
-  freeze         -- both gateways are stopped and neither database has
-                    active/transactional sessions; data may already exist
-                    (used before a target dump during rollback);
+  freeze         -- both gateways are stopped, non-idle sessions abort the
+                    guard, idle sessions are terminated and both databases are
+                    re-checked empty before a target dump during rollback;
   terminate-idle -- re-run the final guard, then terminate only idle sessions
                     in the working database (`$POSTGRES_DB`).
 
@@ -39,12 +39,14 @@ import sys
 
 PREFLIGHT_DB = "webaccess_preflight"
 SYSTEM_DBS = {"postgres", "template0", "template1"}
-NON_IDLE_STATES = {"active", "idle in transaction", "idle in transaction (aborted)"}
+# Only a plain `idle` session may be terminated; every other state blocks the
+# guard. Empty output with rc=0 means no session, anything else is an error.
 
 SESSION_SQL = (
     "select coalesce(state, 'unknown') || '=' || count(*) "
     "from pg_stat_activity where datname = current_database() "
-    "and pid <> pg_backend_pid() group by state order by 1"
+    "and pid <> pg_backend_pid() and backend_type = 'client backend' "
+    "group by state order by 1"
 )
 
 TABLE_SQL = (
@@ -104,10 +106,9 @@ def psql(root: str, database: str, sql: str) -> str:
 
 
 def container_running(root: str, service: str) -> bool:
-    output = run(
-        compose_command(root, "ps", "-q", "--status", "running", service),
-        check=False,
-    )
+    # Fail closed: a non-zero `compose ps` is an error, not "stopped". Only an
+    # empty stdout from a successful command means the service is not running.
+    output = run(compose_command(root, "ps", "-q", "--status", "running", service))
     return bool(output.strip())
 
 
@@ -126,7 +127,7 @@ def parse_counts(output: str) -> dict[str, int]:
 
 
 def non_idle(counts: dict[str, int]) -> dict[str, int]:
-    return {state: count for state, count in counts.items() if state in NON_IDLE_STATES and count}
+    return {state: count for state, count in counts.items() if state != "idle" and count}
 
 
 def final_problems(
@@ -152,15 +153,18 @@ def final_problems(
 
 
 def freeze_problems(running: dict[str, bool], sessions: dict[str, dict[str, int]]) -> list[str]:
-    """Pure writer-freeze decision for a populated database (rollback dump)."""
+    """Pure writer-freeze decision for a populated database (rollback dump).
+
+    Any remaining client session blocks the dump: an idle one could start a
+    write after the guard returned.
+    """
     problems: list[str] = []
     for service in ("gateway", "gateway-preflight"):
         if running.get(service, False):
             problems.append(f"container {service} is still running")
     for database, counts in sessions.items():
-        active = non_idle(counts)
-        if active:
-            problems.append(f"{database} has non-idle sessions: {active}")
+        if counts:
+            problems.append(f"{database} still has client sessions: {counts}")
     return problems
 
 
@@ -206,32 +210,47 @@ def command_final(root: str) -> None:
     print(f"final: OK (both gateways stopped, {database} empty, no non-idle sessions)")
 
 
+def terminate_idle(root: str, database: str) -> int:
+    sql = (
+        "select count(*) from ("
+        "select pg_terminate_backend(pid) from pg_stat_activity "
+        "where datname = current_database() and pid <> pg_backend_pid() "
+        "and backend_type = 'client backend' and state = 'idle'"
+        ") terminated"
+    )
+    return int(psql(root, database, sql).strip() or "0")
+
+
 def command_freeze(root: str) -> None:
     database = working_database(root)
+    databases = (database, PREFLIGHT_DB)
     running = {
         "gateway": container_running(root, "gateway"),
         "gateway-preflight": container_running(root, "gateway-preflight"),
     }
-    sessions = {
-        database: parse_counts(psql(root, database, SESSION_SQL)),
-        PREFLIGHT_DB: parse_counts(psql(root, PREFLIGHT_DB, SESSION_SQL)),
-    }
-    problems = freeze_problems(running, sessions)
+    for name in databases:
+        counts = parse_counts(psql(root, name, SESSION_SQL))
+        active = non_idle(counts)
+        require(not active, f"{name} has non-idle sessions: {active}")
+        if counts.get("idle"):
+            terminated = terminate_idle(root, name)
+            print(f"freeze: terminated {terminated} idle session(s) in {name}")
+        # Re-check immediately: another client may have reconnected.
+        counts = parse_counts(psql(root, name, SESSION_SQL))
+        require(
+            not counts,
+            f"{name} still has client sessions after idle termination: {counts}; "
+            "retry when clients are gone",
+        )
+    problems = freeze_problems(running, {name: {} for name in databases})
     require(not problems, "; ".join(problems))
-    print(f"freeze: OK (both gateways stopped, no non-idle sessions in {database}/{PREFLIGHT_DB})")
+    print(f"freeze: OK (both gateways stopped, no client sessions in {database}/{PREFLIGHT_DB})")
 
 
 def command_terminate_idle(root: str) -> None:
     command_final(root)
     database = working_database(root)
-    sql = (
-        "select count(*) from ("
-        "select pg_terminate_backend(pid) from pg_stat_activity "
-        "where datname = current_database() and pid <> pg_backend_pid() "
-        "and state = 'idle'"
-        ") terminated"
-    )
-    terminated = psql(root, database, sql).strip()
+    terminated = terminate_idle(root, database)
     print(f"terminate-idle: {terminated} idle session(s) terminated in {database}")
 
 
