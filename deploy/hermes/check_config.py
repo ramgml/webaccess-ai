@@ -36,8 +36,7 @@ ROOT = Path(__file__).resolve().parents[2]
 BASE_COMPOSE = ROOT / "docker-compose.yml"
 TARGET_COMPOSE = ROOT / "deploy" / "hermes" / "docker-compose.hermes.yml"
 CADDY_SNIPPET = ROOT / "deploy" / "hermes" / "Caddyfile.webaccess"
-
-CADDY_IMAGE = os.environ.get("CADDY_VALIDATE_IMAGE", "caddy:2.11.4")
+MAINTENANCE_SNIPPET = ROOT / "deploy" / "hermes" / "Caddyfile.webaccess.maintenance"
 
 POSTGRES_DIGEST = "sha256:0cefaabd882e42bcb2a2f3dc56d3ce4770560ba62fd7f197f1a2e008fd5731ab"
 SEARXNG_DIGEST = "sha256:64936ab0847aae6494d37edf688ce792b262e8467d48ad844c0bf3f899a45249"
@@ -242,22 +241,29 @@ def check_compose() -> None:
     print("compose: OK (hermes, production, preflight)")
 
 
-def check_caddy() -> bool:
-    require(CADDY_SNIPPET.is_file(), f"missing {CADDY_SNIPPET}")
-
-    text = CADDY_SNIPPET.read_text(encoding="utf-8")
-    require(
-        text.count("{") == text.count("}"),
-        "Caddy snippet has unbalanced braces",
-    )
+def check_snippet_shape(path, *, proxy: bool, maintenance: bool) -> None:
+    require(path.is_file(), f"missing {path}")
+    text = path.read_text(encoding="utf-8")
+    require(text.count("{") == text.count("}"), f"{path.name} has unbalanced braces")
     require(
         "search-ai-1859.duckdns.org" in text,
-        "Caddy snippet does not target the production domain",
+        f"{path.name} does not target the production domain",
     )
     require(
-        "127.0.0.1:8000" in text,
-        "Caddy snippet does not proxy to the loopback gateway",
+        text.count("# >>> webaccess-ai managed site >>>") == 1
+        and text.count("# <<< webaccess-ai managed site <<<") == 1,
+        f"{path.name} must carry exactly one managed-block marker pair",
     )
+    if proxy:
+        require(
+            "127.0.0.1:8000" in text,
+            f"{path.name} does not proxy to the loopback gateway",
+        )
+    if maintenance:
+        require(
+            'respond "maintenance" 503' in text,
+            f"{path.name} does not return a controlled 503",
+        )
     directives = [
         line.strip()
         for line in text.splitlines()
@@ -265,46 +271,25 @@ def check_caddy() -> bool:
     ]
     require(
         not any(directive.startswith(("handle", "route", "import")) for directive in directives),
-        "Caddy snippet must not carry unrelated routing directives",
+        f"{path.name} must not carry unrelated routing directives",
     )
 
-    if shutil.which("caddy"):
-        result = subprocess.run(
-            [
-                "caddy",
-                "validate",
-                "--config",
-                str(CADDY_SNIPPET),
-                "--adapter",
-                "caddyfile",
-            ],
-            text=True,
-            capture_output=True,
-        )
-        if result.returncode != 0:
-            raise CheckError(f"caddy validate failed: {result.stderr.strip()}")
-        print("caddy: OK (local binary)")
-        return True
 
-    if shutil.which("docker"):
-        probe = subprocess.run(
-            ["docker", "image", "inspect", CADDY_IMAGE],
-            capture_output=True,
-        )
-        if probe.returncode == 0:
+def check_caddy() -> bool:
+    check_snippet_shape(CADDY_SNIPPET, proxy=True, maintenance=False)
+    check_snippet_shape(MAINTENANCE_SNIPPET, proxy=False, maintenance=True)
+
+    text = CADDY_SNIPPET.read_text(encoding="utf-8")
+    require(bool(text.strip()), "Caddy snippet is empty")
+
+    if shutil.which("caddy"):
+        for snippet in (CADDY_SNIPPET, MAINTENANCE_SNIPPET):
             result = subprocess.run(
                 [
-                    "docker",
-                    "run",
-                    "--rm",
-                    "--entrypoint",
                     "caddy",
-                    "-v",
-                    f"{CADDY_SNIPPET}:/etc/caddy/Caddyfile:ro",
-                    CADDY_IMAGE,
                     "validate",
                     "--config",
-                    "/etc/caddy/Caddyfile",
+                    str(snippet),
                     "--adapter",
                     "caddyfile",
                 ],
@@ -312,12 +297,15 @@ def check_caddy() -> bool:
                 capture_output=True,
             )
             if result.returncode != 0:
-                raise CheckError(f"caddy validate failed: {result.stderr.strip()}")
-            print(f"caddy: OK ({CADDY_IMAGE})")
-            return True
+                raise CheckError(
+                    f"caddy validate failed for {snippet.name}: {result.stderr.strip()}"
+                )
+        print("caddy: OK (local binary)")
+        return True
 
     print(
-        "caddy: SKIP (no local binary and no image). Validate on the target with:\n"
+        "caddy: SKIP (no local caddy binary). Validate the snippet explicitly on the "
+        "target; no Docker fallback is used because DOCKER_HOST/context may be remote:\n"
         "  ssh hermes-orenda 'caddy validate --config - --adapter caddyfile' "
         "< deploy/hermes/Caddyfile.webaccess"
     )

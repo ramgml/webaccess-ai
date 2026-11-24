@@ -8,6 +8,11 @@
 #   EXPECTED_SOURCE_IP=... deploy/hermes/check_dns_source.sh
 #   SKIP_HEALTH=1 deploy/hermes/check_dns_source.sh   # after source maintenance starts
 #
+# The gate requires `dig`, at least two independent resolvers and (unless
+# SKIP_HEALTH=1) a public HTTPS health check. The getent fallback exists only
+# for static fixtures and explicitly non-production use: set
+# DNS_ALLOW_GETENT=1 and accept a single system resolver.
+#
 # The script performs DNS lookups and one HTTPS GET. It changes nothing.
 set -euo pipefail
 
@@ -17,12 +22,14 @@ RESOLVERS="${DNS_RESOLVERS:-1.1.1.1 8.8.8.8 9.9.9.9}"
 
 fail=0
 
-check_answer() {
-	local label="$1"
-	shift
-	local ips
-	ips="$("$@" 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | sort -u || true)"
+v4_filter() {
+	# dig +short prints a bare IP; getent ahostsv4 prints "<ip> STREAM <host>".
+	# Take the first field when it is an IPv4 address, then dedup.
+	awk '$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { print $1 }' | sort -u
+}
 
+check_ips() {
+	local label="$1" ips="$2"
 	if [[ -z "$ips" ]]; then
 		echo "FAIL [$label]: no A record returned" >&2
 		fail=1
@@ -37,14 +44,26 @@ check_answer() {
 }
 
 if command -v dig >/dev/null 2>&1; then
-	for resolver in $RESOLVERS; do
-		check_answer "dig @$resolver" dig +short "@$resolver" A "$DOMAIN"
-	done
-	answer="$(dig +noall +answer @1.1.1.1 A "$DOMAIN" 2>/dev/null | head -1 || true)"
-	[[ -n "$answer" ]] && echo "info: $answer"
+	read -r -a resolver_list <<<"$RESOLVERS"
+	if (( ${#resolver_list[@]} < 2 )); then
+		echo "FAIL: at least two resolvers are required; got ${#resolver_list[@]}" >&2
+		fail=1
+	else
+		for resolver in "${resolver_list[@]}"; do
+			ips="$(dig +short "@$resolver" A "$DOMAIN" 2>/dev/null | v4_filter || true)"
+			check_ips "dig @$resolver" "$ips"
+		done
+		answer="$(dig +noall +answer "@${resolver_list[0]}" A "$DOMAIN" 2>/dev/null | head -1 || true)"
+		[[ -n "$answer" ]] && echo "info: $answer"
+	fi
+elif [[ "${DNS_ALLOW_GETENT:-0}" == "1" ]]; then
+	echo "WARN: dig is unavailable; using the single system resolver (non-production mode)" >&2
+	# getent ahostsv4 prints "<ip> STREAM <host>"; take the first field and dedup.
+	ips="$(getent ahostsv4 "$DOMAIN" 2>/dev/null | v4_filter || true)"
+	check_ips "getent ahostsv4" "$ips"
 else
-	echo "WARN: dig is unavailable; checking the system resolver only" >&2
-	check_answer "system resolver" getent ahostsv4 "$DOMAIN"
+	echo "FAIL: dig is unavailable; install bind-utils/dnsutils or set DNS_ALLOW_GETENT=1 only for a non-production fixture" >&2
+	fail=1
 fi
 
 if [[ "${SKIP_HEALTH:-0}" == "1" ]]; then

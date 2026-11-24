@@ -13,19 +13,29 @@ rollback — в
 | Файл | Назначение |
 |---|---|
 | `docker-compose.hermes.yml` | Compose override: без встроенного Caddy, gateway только на loopback, pinned-образы, изолированные имена, лимиты |
-| `Caddyfile.webaccess` | Append-only production site для системного Caddy |
+| `Caddyfile.webaccess` | Append-only production site для системного Caddy (с managed-маркерами) |
+| `Caddyfile.webaccess.maintenance` | Тот же site, но с контролируемым `503` на время DNS/data rollback |
+| `caddy_site.sh` | `prepare`/`activate`/`maintenance`/`rollback` с SHA-256 guard и validate-before-reload |
 | `check_config.py` | Проверяет все целевые profiles и (если доступно) синтаксис Caddy |
-| `check_dns_source.sh` | Read-only gate: production-имя всё ещё указывает на source |
+| `check_dns_source.sh` | Read-only gate: production-имя всё ещё указывает на source; multi-resolver, обязательный `dig` |
 | `check_images.sh` | Read-only gate: image ID на target совпадают с аудитом source |
+| `check_target_env.py` | Секретный gate target `.env` без вывода значений + fingerprint `FERNET_KEY` |
+| `preflight_guard.py` | Non-destructive guard writers для `webaccess_preflight`, обеих БД и контейнеров |
+| `scripts/` | Target-скрипты warmup/restart/backup с полным Compose invocation |
+| `systemd/` | Target-юниты и таймеры; включаются только после smoke и проверенного restore |
 
 ## Compose profiles
 
 Всегда используйте базовый файл вместе с этим override. Запускать базовый файл
 на target отдельно запрещено: в нём есть встроенный Caddy и mutable-теги.
+Полный invocation всегда содержит оба `-f` и явный project name:
 
 ```bash
 cd /srv/webaccess-ai
-COMPOSE=(docker compose -f docker-compose.yml -f deploy/hermes/docker-compose.hermes.yml)
+COMPOSE=(docker compose --project-directory /srv/webaccess-ai \
+  --project-name webaccess-ai-hermes \
+  -f /srv/webaccess-ai/docker-compose.yml \
+  -f /srv/webaccess-ai/deploy/hermes/docker-compose.hermes.yml)
 
 # только инфраструктура
 "${COMPOSE[@]}" --profile hermes up -d postgres searxng crawl4ai
@@ -69,7 +79,10 @@ ssh hermes-orenda \
 
 ```bash
 cd /srv/webaccess-ai
-COMPOSE=(docker compose -f docker-compose.yml -f deploy/hermes/docker-compose.hermes.yml)
+COMPOSE=(docker compose --project-directory /srv/webaccess-ai \
+  --project-name webaccess-ai-hermes \
+  -f /srv/webaccess-ai/docker-compose.yml \
+  -f /srv/webaccess-ai/deploy/hermes/docker-compose.hermes.yml)
 "${COMPOSE[@]}" --profile hermes pull postgres searxng crawl4ai
 deploy/hermes/check_images.sh
 ```
@@ -90,106 +103,164 @@ deploy/hermes/check_dns_source.sh
 SKIP_HEALTH=1 deploy/hermes/check_dns_source.sh
 ```
 
-Проверить snippet собственным Caddy target, не создавая там файл, можно через
-stdin (read-only):
+`check_config.py` больше не использует Docker fallback: `DOCKER_HOST`/context
+может указывать на production, и случайный `docker run` создал бы контейнер на
+удалённом хосте. Если локального `caddy` нет, скрипт печатает `SKIP` и просит
+явную target-команду. Проверить snippet собственным Caddy target, не создавая
+там файл, можно через stdin (read-only):
 
 ```bash
 ssh hermes-orenda 'caddy validate --config - --adapter caddyfile' \
   < deploy/hermes/Caddyfile.webaccess
 ```
 
+`check_dns_source.sh` требует `dig` и минимум два независимых resolver'а.
+getent-fallback (`DNS_ALLOW_GETENT=1`) существует только для локальных фикстур:
+он парсит первое поле `getent ahostsv4` (`IP STREAM host`) и dedup'ит адреса, но
+не является production gate.
+
+## Секретный gate target
+
+`.env` на target обязателен, owner/mode `0600`. Гейт не печатает значения и
+проверяет `FERNET_KEY`, `ADMIN_PASSWORD`, `POSTGRES_PASSWORD`,
+`CRAWL4AI_API_TOKEN` на непустоту и отсутствие дефолтов, а также SearXNG
+`server.secret_key` и права файла:
+
+```bash
+ssh code-factory 'python3 - fingerprint --env-file /srv/webaccess-ai/.env' \
+  < deploy/hermes/check_target_env.py      # 64-hex, без значения ключа
+
+ssh hermes-orenda 'python3 /srv/webaccess-ai/deploy/hermes/check_target_env.py check \
+  --env-file /srv/webaccess-ai/.env \
+  --searxng-settings /srv/webaccess-ai/searxng/settings.yml \
+  --owner root \
+  --expected-fernet-fingerprint <hex>'
+```
+
+`--dummy` предназначен только для локальных фикстур и отказывается работать при
+`HERMES_TARGET_ENV_PRODUCTION=1`.
+
 ## Активация и rollback Caddy
 
 В системном Caddyfile есть другие production-маршруты. Никогда не заменяйте
-его файлом `Caddyfile.webaccess`: добавьте snippet в копию, проверьте весь файл,
-просмотрите diff и только потом устанавливайте атомарно.
-
-Задайте пути на `hermes-orenda`:
+его файлом `Caddyfile.webaccess`: `caddy_site.sh` строит candidate append-only,
+фиксирует SHA-256 baseline/candidate, валидирует весь файл и устанавливает его
+атомарно.
 
 ```bash
-TS="$(date -u +%Y%m%dT%H%M%SZ)"
-BACKUP="/root/webaccess-migration/Caddyfile.pre-webaccess-$TS"
-CANDIDATE="/root/webaccess-migration/Caddyfile.candidate-$TS"
-install -d -m 0700 /root/webaccess-migration
-cp -a /etc/caddy/Caddyfile "$BACKUP"
-cp -a /etc/caddy/Caddyfile "$CANDIDATE"
-cat /srv/webaccess-ai/deploy/hermes/Caddyfile.webaccess >> "$CANDIDATE"
-caddy validate --config "$CANDIDATE" --adapter caddyfile
-diff -u "$BACKUP" "$CANDIDATE"   # только добавленный site, ничего больше
+# host: hermes-orenda
+cd /srv/webaccess-ai
+deploy/hermes/caddy_site.sh prepare
 ```
 
-Активация зависит от сценария. Выберите один сценарий до окна миграции и
-зафиксируйте его в migration record.
+`prepare` сохраняет baseline в `/root/webaccess-migration/Caddyfile.baseline`
+(mode `0600`), строит `Caddyfile.candidate` и пишет `*.sha256`. Если baseline уже
+есть, текущий Caddyfile обязан совпадать с ним; иначе — abort и новый prepare
+после review.
+
+Перед `activate` скрипт повторно сверяет hash baseline/candidate с sidecar,
+требует, чтобы текущий Caddyfile всё ещё совпадал с baseline, и только затем
+делает atomic install + `systemctl reload caddy`. Дрейф после prepare — abort без
+активации устаревшего candidate.
 
 ### Сценарий A — DNS-01 или заранее подготовленный сертификат
 
-Сертификат получают/загружают до переключения DNS. Используйте этот сценарий,
-только если в системном Caddy уже работает DNS-01-модуль с credentials или
-сертификаты подготовлены локально. Не кладите DNS credentials и приватные ключи
-в этот репозиторий.
+Ранний health 200 на `:8000` невозможен, пока production gateway не запущен, а
+preflight gateway слушает `:8001`. Поэтому порядок такой: сначала target gateway
+на `:8000`, затем активация Caddy, затем bounded wait на TLS/health 200 через
+`--resolve`, и только потом DNS switch.
 
-1. Добавьте нужную директиву `tls` в локальную, некоммитимую копию candidate
-   (например, `tls { dns <provider> }` или
-   `tls /path/fullchain.pem /path/key.pem`).
-2. Проверьте и сравните весь candidate, как выше.
-3. Активируйте до переключения DNS:
-
-   ```bash
-   cp "$CANDIDATE" /etc/caddy/Caddyfile.new
-   chmod 0644 /etc/caddy/Caddyfile.new
-   mv /etc/caddy/Caddyfile.new /etc/caddy/Caddyfile
-   systemctl reload caddy
-   systemctl is-active caddy
-   ```
-
-4. Докажите production TLS прямым обращением к IP target с production
-   SNI/Host, пока DNS ещё указывает на source:
-
-   ```bash
-   curl -fsS --resolve search-ai-1859.duckdns.org:443:185.250.181.70 \
-     https://search-ai-1859.duckdns.org/healthz
-   ```
-
-5. Проверьте чужие маршруты, перечисленные в migration record, и только потом
-   продолжайте.
-
-### Сценарий B — HTTP-01 / TLS-ALPN-01 после переключения DNS
-
-Это сценарий по умолчанию для текущего системного Caddy, пока DNS-01 не
-подтверждён.
-
-1. До cutover только создайте, проверьте и сравните candidate. **Не**
-   устанавливайте его и не перезагружайте Caddy: это запустит ACME против
-   старого DNS target и может уйти в retry/backoff.
-2. После подтверждения переключения DNS на нескольких resolver'ах
-   активируйте candidate так же, как в сценарии A, затем дождитесь выпуска
-   сертификата с явным timeout:
-
-   ```bash
-   timeout 180 bash -c '
-     until curl -fsS --resolve search-ai-1859.duckdns.org:443:185.250.181.70 \
-       https://search-ai-1859.duckdns.org/healthz >/dev/null; do sleep 5; done'
-   ```
-
-3. При timeout или ошибке сертификата немедленно верните backup и
-   перезагрузите Caddy (см. rollback ниже), затем выполните выбранный в runbook
-   DNS/data rollback.
-
-### Rollback изменения Caddy
+Если нужен DNS-01 или локальный сертификат, подготовьте **некоммитимую** копию
+snippet с `tls` внутри managed block и передайте её через `SNIPPET`:
 
 ```bash
-cp "$BACKUP" /etc/caddy/Caddyfile.new
-chmod 0644 /etc/caddy/Caddyfile.new
-mv /etc/caddy/Caddyfile.new /etc/caddy/Caddyfile
-systemctl reload caddy
-systemctl is-active caddy
-caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+# host: hermes-orenda
+set -euo pipefail
+cd /srv/webaccess-ai
+TARGET_STATE=/root/webaccess-migration
+SNIPPET="$TARGET_STATE/Caddyfile.webaccess.dns01" deploy/hermes/caddy_site.sh prepare
+deploy/hermes/caddy_site.sh activate
+
+deadline=$((SECONDS + 180))
+until curl -fsS --resolve search-ai-1859.duckdns.org:443:185.250.181.70 \
+    https://search-ai-1859.duckdns.org/healthz >/dev/null; do
+  (( SECONDS < deadline )) || {
+    echo "STOP: TLS/health timeout"; deploy/hermes/caddy_site.sh rollback; exit 1; }
+  sleep 5
+done
 ```
 
-Восстановленный конфиг убирает только site webaccess-ai и сохраняет все
-существовавшие маршруты. После reload повторно проверьте чужие маршруты из
-migration record. В сценарии B не активируйте site снова, пока не решены вопросы
-DNS и data rollback.
+Не кладите DNS credentials и приватные ключи в этот репозиторий.
+
+### Сценарий B — HTTP-01 / TLS-ALPN-01 после переключения DNS (default)
+
+До switch — только `prepare`, без `activate`: иначе ACME пойдёт против старого
+DNS и может уйти в retry/backoff. После подтверждения A-записи на нескольких
+resolver'ах:
+
+```bash
+# host: hermes-orenda
+set -euo pipefail
+cd /srv/webaccess-ai
+deploy/hermes/caddy_site.sh activate
+deadline=$((SECONDS + 180))
+until curl -fsS --resolve search-ai-1859.duckdns.org:443:185.250.181.70 \
+    https://search-ai-1859.duckdns.org/healthz >/dev/null; do
+  (( SECONDS < deadline )) || {
+    echo "STOP: certificate/health timeout; rolling back Caddy";
+    deploy/hermes/caddy_site.sh rollback; exit 1; }
+  sleep 5
+done
+```
+
+Bounded wait обязателен: без него ошибка ACME оставляет Caddy в бесконечном
+retry.
+
+### Maintenance 503 и rollback
+
+`maintenance` подставляет в managed block ответ `503` и сохраняет чужие
+маршруты. Используйте его при data rollback: stale DNS-клиенты не должны попасть
+на target gateway.
+
+```bash
+# host: hermes-orenda
+cd /srv/webaccess-ai
+deploy/hermes/caddy_site.sh maintenance
+```
+
+`rollback` сверяет текущий Caddyfile с активированным candidate. Если файл
+совпадает — восстанавливает baseline. Если Caddyfile изменился извне — не
+кладёт старый baseline поверх чужих правок, а удаляет только managed block из
+актуального файла, валидирует результат и перезагружает Caddy. Изменение
+соседних маршрутов требует review и `ALLOW_NEIGHBOR_DRIFT=1`.
+
+```bash
+# host: hermes-orenda
+cd /srv/webaccess-ai
+deploy/hermes/caddy_site.sh rollback
+systemctl is-active caddy
+```
+
+После reload проверьте чужие routes из migration record. В сценарии B не
+активируйте site снова, пока не решены вопросы DNS и data rollback.
+
+## Target timers и backups
+
+Юниты в `deploy/hermes/systemd/` используют полный Compose invocation (оба `-f`,
+project `webaccess-ai-hermes`), поэтому старые source-команды с
+`WorkingDirectory=/srv/webaccess-ai` + `docker compose restart` на target
+неприменимы.
+
+- warmup выполняется внутри Crawl4AI container через Compose network: target не
+  публикует `11235`, а токен остаётся в окружении контейнера;
+- restart идёт через оба Compose-файла;
+- backup вызывает `pg_dump`/`pg_restore -l` внутри postgres container с
+  `POSTGRES_USER`/`POSTGRES_DB`, пишет `umask 077` в каталог `0700`, атомарно
+  публикует dump и SHA-256.
+
+Таймеры включаются **только после** зелёного smoke и успешного тестового
+restore свежего target backup (runbook, раздел 5). Warmup/restart source-таймеры
+на target не устанавливаются.
 
 ## Граница production
 

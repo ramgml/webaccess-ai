@@ -1,0 +1,11 @@
+[Unit]
+Description=webaccess-ai (hermes): daily verified PostgreSQL backup
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+RandomizedDelaySec=15m
+Persistent=true
+Unit=webaccess-ai-hermes-backup.service
+
+[Install]
+WantedBy=timers.target
