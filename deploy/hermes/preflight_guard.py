@@ -28,6 +28,11 @@ Usage:
     python3 deploy/hermes/preflight_guard.py freeze
     python3 deploy/hermes/preflight_guard.py terminate-idle
 
+Every Compose call carries the profiles the guard addresses explicitly
+(`GUARD_PROFILES`), so the commands above work without an ambient
+`COMPOSE_PROFILES`. Enabling a profile only defines its services; it never
+starts one.
+
 Exit codes: 0 = guard satisfied, 1 = unsafe state, 2 = usage/runtime error.
 """
 
@@ -39,6 +44,13 @@ import sys
 
 PREFLIGHT_DB = "webaccess_preflight"
 SYSTEM_DBS = {"postgres", "template0", "template1"}
+# Services the guard addresses live behind profiles: postgres/searxng/crawl4ai
+# -> hermes, gateway -> production, gateway-preflight -> preflight. Passing
+# them on every call keeps `ps`/`exec` resolvable without an ambient
+# COMPOSE_PROFILES; otherwise `docker compose ps -q gateway-preflight` fails
+# with "no such service: crawl4ai" (its depends_on target stays undefined).
+# `--profile` only defines a service; it never starts one.
+GUARD_PROFILES = ("hermes", "production", "preflight")
 # Only a plain `idle` session may be terminated; every other state blocks the
 # guard. Empty output with rc=0 means no session, anything else is an error.
 
@@ -65,6 +77,7 @@ def require(condition: bool, message: str) -> None:
 
 
 def compose_command(root: str, *args: str) -> list[str]:
+    profiles = [item for profile in GUARD_PROFILES for item in ("--profile", profile)]
     return [
         "docker",
         "compose",
@@ -76,6 +89,7 @@ def compose_command(root: str, *args: str) -> list[str]:
         f"{root}/docker-compose.yml",
         "-f",
         f"{root}/deploy/hermes/docker-compose.hermes.yml",
+        *profiles,
         *args,
     ]
 
