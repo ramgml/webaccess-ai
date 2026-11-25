@@ -27,7 +27,7 @@ rollback — в
 | `check_dns_source.sh` | Read-only gate: production-имя всё ещё указывает на source; multi-resolver, обязательный `dig` |
 | `check_images.sh` | Read-only gate: image ID на target совпадают с аудитом source |
 | `check_target_env.py` | Секретный gate target `.env` без вывода значений + fingerprint `FERNET_KEY` |
-| `preflight_guard.py` | Fail-closed guard writers: `preflight`/`final` без изменений, `freeze` завершает только `idle` сессии в обеих БД и перепроверяет их отсутствие |
+| `preflight_guard.py` | Fail-closed guard writers: `preflight`/`final` без изменений, `freeze` завершает только `idle` сессии в обеих БД и перепроверяет их отсутствие; сам передаёт `--profile hermes --profile production --profile preflight`, так что работает без ambient `COMPOSE_PROFILES` |
 | `scripts/` | Target-скрипты warmup/restart/backup с полным Compose invocation |
 | `systemd/` | Target-юниты и таймеры; включаются только после smoke и проверенного restore |
 
@@ -57,6 +57,10 @@ COMPOSE=(docker compose --project-directory /srv/webaccess-ai \
 Сервис `caddy` из базового файла отнесён к profile `builtin-caddy`. Никогда не
 включайте этот profile на `hermes-orenda`: системный Caddy занимает `80/443` и
 обслуживает чужие маршруты Orenda/Hermes.
+
+`--profile` только объявляет сервисы, но не запускает их. Guard'ы
+(`preflight_guard.py`) передают нужные profile'и сами, поэтому документированные
+команды не требуют ambient `COMPOSE_PROFILES`.
 
 Секреты времени выполнения остаются в `.env` на target и передаются по
 согласованному секретному каналу. В этом пакете их нет. Не выполняйте команды,

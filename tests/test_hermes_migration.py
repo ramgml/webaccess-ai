@@ -637,6 +637,145 @@ def test_guard_only_counts_client_backends() -> None:
     assert "backend_type = 'client backend'" in GUARD_SCRIPT.read_text(encoding="utf-8")
 
 
+# --- guard Compose profiles ---------------------------------------------------
+
+SERVICE_PROFILES = {
+    "postgres": "hermes",
+    "searxng": "hermes",
+    "crawl4ai": "hermes",
+    "gateway": "production",
+    "gateway-preflight": "preflight",
+}
+
+
+def service_block(text: str, service: str) -> str:
+    match = re.search(rf"(?ms)^  {re.escape(service)}:\n(.*?)(?=^  \S|\Z)", text)
+    assert match, f"service {service} not found"
+    return match.group(1)
+
+
+def docker_stub(tmp_path: Path) -> tuple[dict[str, str], Path]:
+    """PATH with a `docker` stub that enforces Compose profile semantics.
+
+    The stub knows which profile defines each service and fails exactly like
+    real `docker compose` ("no such service: <name>") when a command addresses
+    a service whose profile was not passed with `--profile`.
+    """
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    link_tools(bin_dir, "python3")
+    log = tmp_path / "docker.log"
+    body = f"""#!{sys.executable}
+import os
+import sys
+
+args = sys.argv[1:]
+with open(os.environ["DOCKER_LOG"], "a", encoding="utf-8") as fh:
+    fh.write(" ".join(args) + "\\n")
+
+if not args or args[0] != "compose":
+    print("unexpected docker invocation", file=sys.stderr)
+    raise SystemExit(2)
+
+profiles: set[str] = set()
+rest: list[str] = []
+index = 0
+while index < len(args):
+    item = args[index]
+    if item == "--profile":
+        profiles.add(args[index + 1])
+        index += 2
+    elif item in ("-f", "--project-directory", "--project-name"):
+        index += 2
+    else:
+        rest.append(item)
+        index += 1
+
+rest = rest[1:]  # drop the "compose" subcommand name itself
+service_profiles = {SERVICE_PROFILES!r}
+
+
+def require(service: str) -> None:
+    profile = service_profiles.get(service)
+    if profile is None:
+        print(f"unknown service: {{service}}", file=sys.stderr)
+        raise SystemExit(2)
+    if profile not in profiles:
+        print(f"no such service: {{service}}", file=sys.stderr)
+        raise SystemExit(1)
+
+
+command = rest[0]
+if command == "ps":
+    require(rest[-1])
+    raise SystemExit(0)
+if command == "exec":
+    require(rest[2])
+    script = rest[5] if len(rest) > 5 else ""
+    if "printf %s" in script:
+        print("gateway")
+    raise SystemExit(0)
+print(f"unsupported compose command: {{command}}", file=sys.stderr)
+raise SystemExit(2)
+"""
+    make_executable(bin_dir / "docker", body)
+    env = {"PATH": str(bin_dir), "DOCKER_LOG": str(log)}
+    return env, log
+
+
+def test_compose_command_passes_guard_profiles_deterministically(monkeypatch) -> None:
+    guard = load_guard()
+    command = guard.compose_command(
+        "/srv/webaccess-ai", "ps", "-q", "--status", "running", "gateway-preflight"
+    )
+    assert guard.GUARD_PROFILES == ("hermes", "production", "preflight")
+    assert [command[i + 1] for i, item in enumerate(command) if item == "--profile"] == list(
+        guard.GUARD_PROFILES
+    )
+    assert command.index("--profile") < command.index("ps")
+    monkeypatch.setenv("COMPOSE_PROFILES", "builtin-caddy")
+    assert (
+        guard.compose_command(
+            "/srv/webaccess-ai", "ps", "-q", "--status", "running", "gateway-preflight"
+        )
+        == command
+    )
+
+
+def test_docker_stub_reproduces_no_such_service_without_profiles(tmp_path) -> None:
+    env, _ = docker_stub(tmp_path)
+    result = subprocess.run(
+        ["docker", "compose", "-f", "x", "ps", "-q", "--status", "running", "gateway-preflight"],
+        text=True,
+        capture_output=True,
+        cwd=tmp_path,
+        env=env,
+    )
+    assert result.returncode == 1
+    assert "no such service: gateway-preflight" in result.stderr
+
+
+@pytest.mark.parametrize("phase", ["preflight", "final", "terminate-idle", "freeze"])
+def test_guard_runs_without_ambient_compose_profiles(tmp_path, phase) -> None:
+    env, log = docker_stub(tmp_path)
+    assert "COMPOSE_PROFILES" not in env
+    result = run_script(GUARD_SCRIPT, ["--root", "/srv/webaccess-ai", phase], env=env, cwd=tmp_path)
+    assert result.returncode == 0, result.stderr
+    calls = log.read_text(encoding="utf-8").splitlines()
+    assert calls
+    for call in calls:
+        for profile in ("hermes", "production", "preflight"):
+            assert f"--profile {profile}" in call, call
+
+
+def test_guard_profiles_cover_every_compose_service_profile() -> None:
+    guard = load_guard()
+    override = (DEPLOY / "docker-compose.hermes.yml").read_text(encoding="utf-8")
+    for service, profile in SERVICE_PROFILES.items():
+        assert f'profiles: ["{profile}"]' in service_block(override, service)
+        assert profile in guard.GUARD_PROFILES
+
+
 # --- target units, scripts and runbook guards ---------------------------------
 
 
